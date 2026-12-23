@@ -34,7 +34,7 @@
 
 ## 3. Architecture (one process, a few dedicated threads, no helper executables)
 ```
- mic ─► Audio (cpal→rubato 16k→Silero VAD) ─► Voice link (Gemini Live WS) ◄─► speaker (24k)
+ mic ─► Audio (WASAPI 16k, 20 ms frames) ─► Voice link (Gemini Live WS) ◄─► speaker (WASAPI 24k)
                                                    │ tool calls (do_task, answer, stop, confirm)
                                                    ▼
  hotkeys/LL hooks ─► Supervisor (state machine, kill switch, consent) ─► Task engine (observe→plan→act→verify)
@@ -106,7 +106,7 @@
   - Echo: this PC has only a built-in mic and speakers, so Buddy's voice reaches its own mic. Use the communications stream category and, where the mic offers it (`IAcousticEchoCancellationControl`, Windows 11), point echo cancellation at the speaker; measure what is left. Until echo is measured as handled (or headphones are used), the mic is open only while the talk key is held.
   - Local "stop": Windows' offline `SpeechRecognizer` with a small grammar ("stop", "buddy stop", "cancel"; en-US installed, checked 2026-12-23) listens locally, so stop works without the network.
 - **Modes:**
-  - push-to-talk (hold key, via LL keyboard hook; the default);
+  - push-to-talk (hold Right Ctrl alone, via LL keyboard hook; the default; decided in M3);
   - toggle;
   - conversation (Live's server VAD; only once echo is handled);
   - optional wake word later (candidate: `rustpotter`, to evaluate).
@@ -115,13 +115,14 @@
 ## 9. Rust stack (pin versions at scaffold; all checked for maintenance first)
 `tokio`, `tokio-tungstenite` with Windows' own TLS (Live WS), `reqwest`+`serde` (Gemini REST / Ollama), `windows` (Win32/WinRT bindings, WASAPI audio, speech recognition, Credential Manager), `image`/`fast_image_resize`+JPEG encoder, `tracing`+`tracing-appender` (structured logs, frames redacted), `thiserror`/`anyhow`, `toml`+`notify`, `keyring`.
 
-Workspace crates:
-- `buddy-core`: supervisor, task engine, types;
-- `buddy-voice`: audio, VAD, Live client;
-- `buddy-brain`: Gemini/Ollama planners behind `trait Brain`;
-- `buddy-see`: capture, UIA, OCR, set-of-marks;
-- `buddy-act`: input, lease, overlay;
-- `buddy-app`: tray-less daemon and config.
+Workspace crates (as built; updated 2026-12-23):
+- `buddy-core`: config, hotkey chords, supervisor and cancellation, shared types;
+- `buddy-win`: everything that talks to Windows: capture, UI Automation, OCR, input and the pointer lease, presence hooks, hotkey thread, elevation and the private pipe;
+- `buddy-see`: eyes and hands on top of it: looks, set-of-marks, verified actions, gestures, privacy, the administrator copy's protocol;
+- `buddy-pixels`: pixel change detection;
+- `buddy-app`: the `buddy` binary (no window), its commands and config;
+- `buddy-voice` (M3): audio, the Live client and the session manager;
+- `buddy-brain` (M4): planners behind `trait Brain`.
 
 ## 10. Milestones (each ends with a measurable acceptance test)
 - **M0. Skeleton.** Workspace, config, logging, kill-switch hotkey, PMv2 manifest.
@@ -148,6 +149,12 @@ Workspace crates:
     - latency: action 6-15 ms median (Settings 103 ms: it switches pages before the selection reads back); settle 47 ms median with an expectation, ~330 ms without one (waits for 250 ms of stable screen).
     - not covered yet: an app hanging during an action (the timeout path is in code, not exercised on a real app in M2).
 - **M3. Voice.** A spoken conversation that does not drop, does not talk over the person, and stops at once when told: the channel M4's brain will speak through.
+  - *What M3 is for:* ears, mouth and reflexes. The voice model never acts on the screen; it hands goals to the task engine (M4), which works through the verified hands of M2, so Buddy only ever says what actually happened.
+  - *Decided with you (2026-12-23):*
+    - **Model while building: `gemini-4-live`.** On the free tier `gemini-live-1` allows 20 requests a day and every connection and resume counts; one drop test would use half of it. The model is a `buddy.toml` setting; `buddy voice probe` re-checks the model and limits.
+    - **Talk key: hold Right Ctrl alone.** Ctrl+Fn was measured impossible on this laptop: Fn never reaches Windows (`buddy-win/tests/key_probe.rs`: Ctrl+Fn arrives as plain Left Ctrl, vk 0xA2). Listening starts once Right Ctrl has been held 300 ms with no other key; any other key during it means a shortcut, and Buddy does nothing. Release sends. The key is set in `buddy.toml`; that Right Ctrl reaches Windows (vk 0xA3) is checked at the first push-to-talk test.
+    - **Connection: both modes built, `on_demand` the default.** `on_demand` connects when the talk key is pressed and keeps the session open for a few minutes after the last exchange, so follow-ups are instant, then closes (resume handle kept). `always` stays connected with keep-alive. One setting switches them; both pass the same tests.
+    - **Spoken stop: local listening while Buddy works or speaks.** The offline recognizer hears only the stop words, on the PC; audio goes to Gemini only while the talk key is held (or in conversation mode). This resolves the earlier contradiction between "mic only while the key is held" and "say stop".
   - *Build order:*
     1. key and probe: `buddy key set gemini` (typed without echo, stored in Credential Manager), `buddy voice probe` (connect, setup, report model, latency and today's request count);
     2. Live transport (`buddy-voice` crate): every client and server message typed; unknown fields ignored; logged without audio or key;
@@ -169,6 +176,7 @@ Workspace crates:
     - transcripts: both sides recorded for every turn of these runs;
     - by hand: a 10-minute real conversation on this laptop's mic and speakers.
 - **M4. Brain.** `do_task` loop with set-of-marks planning, expectations and re-planning.
+  - *Rule:* text read from the screen (pages, mail, documents) reaches the brain marked as data, never as instructions: a page that says "ignore your task and ..." is content, not a command.
   - *Accept:* a 25-task benchmark (open, find, fill, navigate, multi-app) runs with success rate, wrong-click rate, steps and latency logged.
   - *Accept:* wrong clicks below 1%.
 - **M5. Buddy behaviour.** Clarifying questions, progress narration, consent read-backs, memory of preferences, cost and budget meters.
@@ -243,7 +251,7 @@ Built and tested before any voice work, in this order. "Stop reaches every runni
    - *Taking over by hand: passed (2026-12-23).* `pointer.rs` `person_takes_over_by_hand`: your real mouse and keyboard through Windows' input hooks (every earlier takeover test only simulated the person). Untouched, Buddy held 2001 ms of 2000; you moved the mouse during a hold → Buddy let go in 61 ms; during a drag → 84 ms, nothing dropped; you pressed only Shift during a hold → 55 ms. Nothing left held, lease rules 4/4. A beep is the cue to act; the stuck-key check waits for the person to lift their own key. Seen on the way, not yet explained: twice a freshly started test Brave showed only its own toolbar to Buddy (no page) for 5 s; it did not recur in 5 later runs, and Buddy reads that state truthfully. Watch for it in M3.
 
 ## 10b. How Buddy is used (decided 2026-12-23)
-- No app window and no settings screen. Buddy runs in the background; a hotkey (Ctrl+Alt based, the exact keys settled in M3) brings it up to listen; it does the task and says what happened.
+- No app window and no settings screen. Buddy runs in the background; holding Right Ctrl alone brings it up to listen (decided 2026-12-23; Ctrl+Fn is impossible here: Fn never reaches Windows); it does the task and says what happened.
 - A small pop-up chat on top may come later, only if it earns its place.
 
 ## 11. Risks and open questions
