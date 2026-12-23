@@ -1,0 +1,311 @@
+//! `buddy`: the Buddy desktop assistant. M0 is the skeleton: settings, logging,
+//! a Per-Monitor-V2 DPI check and the stop hotkey that cancels all work.
+#![forbid(unsafe_code)]
+
+mod logging;
+mod watch;
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::{Context, bail};
+use buddy_core::config::DEFAULT_TOML;
+use buddy_core::{Config, ConfigError, StopReason, Supervisor};
+use buddy_win::{HotkeyError, HotkeyThread, InstanceError, SingleInstance};
+use clap::{Parser, Subcommand};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "buddy",
+    version,
+    about = "A voice-first desktop assistant for Windows"
+)]
+struct Cli {
+    /// Settings file [default: %APPDATA%\Buddy\buddy.toml]
+    #[arg(long, global = true, value_name = "FILE")]
+    config: Option<PathBuf>,
+    /// Log folder [default: %LOCALAPPDATA%\Buddy\logs]
+    #[arg(long, global = true, value_name = "DIR")]
+    log_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run Buddy (the default).
+    Run {
+        /// Keep every CPU core busy and run a dummy task, to check that the
+        /// stop hotkey still answers quickly under load.
+        #[arg(long)]
+        simulate_load: bool,
+    },
+    /// Write a commented buddy.toml with the default settings.
+    InitConfig {
+        /// Replace an existing file.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Check buddy.toml and exit.
+    CheckConfig,
+}
+
+/// Distinct exit codes so scripts can tell failures apart.
+mod exit {
+    pub const BAD_CONFIG: u8 = 2;
+    pub const NO_DPI: u8 = 3;
+    pub const ALREADY_RUNNING: u8 = 4;
+    pub const HOTKEY: u8 = 5;
+    pub const OTHER: u8 = 1;
+}
+
+fn known_folder(var: &str, tail: &[&str]) -> anyhow::Result<PathBuf> {
+    let base = std::env::var_os(var).with_context(|| format!("%{var}% is not set"))?;
+    Ok(tail.iter().fold(PathBuf::from(base), |p, t| p.join(t)))
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let config_path = match cli
+        .config
+        .clone()
+        .map_or_else(|| known_folder("APPDATA", &["Buddy", "buddy.toml"]), Ok)
+    {
+        Ok(p) => p,
+        Err(e) => return fail(exit::OTHER, &e),
+    };
+    match cli.command.unwrap_or(Command::Run {
+        simulate_load: false,
+    }) {
+        Command::InitConfig { force } => init_config(&config_path, force),
+        Command::CheckConfig => match Config::load(&config_path) {
+            Ok(c) => {
+                println!(
+                    "{} is valid. Stop: {}",
+                    config_path.display(),
+                    c.hotkeys.stop
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(exit::BAD_CONFIG, &e),
+        },
+        Command::Run { simulate_load } => {
+            let log_dir = match cli
+                .log_dir
+                .map_or_else(|| known_folder("LOCALAPPDATA", &["Buddy", "logs"]), Ok)
+            {
+                Ok(p) => p,
+                Err(e) => return fail(exit::OTHER, &e),
+            };
+            run(&config_path, &log_dir, simulate_load)
+        }
+    }
+}
+
+fn fail(code: u8, e: &dyn std::fmt::Display) -> ExitCode {
+    eprintln!("buddy: {e}");
+    ExitCode::from(code)
+}
+
+fn init_config(path: &Path, force: bool) -> ExitCode {
+    let result = (|| -> anyhow::Result<()> {
+        if path.exists() && !force {
+            bail!(
+                "{} already exists (use --force to replace it)",
+                path.display()
+            );
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        std::fs::write(path, DEFAULT_TOML).with_context(|| format!("writing {}", path.display()))
+    })();
+    match result {
+        Ok(()) => {
+            println!("Wrote {}", path.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(exit::OTHER, &format!("{e:#}")),
+    }
+}
+
+fn run(config_path: &Path, log_dir: &Path, simulate_load: bool) -> ExitCode {
+    // Settings first: a broken file stops Buddy before it does anything.
+    let (config, from_file) = match Config::load(config_path) {
+        Ok(c) => (c, true),
+        Err(ConfigError::NotFound(_)) => (Config::default(), false),
+        Err(e) => return fail(exit::BAD_CONFIG, &e),
+    };
+    let logging = match logging::init(config.log.level, log_dir) {
+        Ok(l) => l,
+        Err(e) => return fail(exit::OTHER, &format!("{e:#}")),
+    };
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), logs = %log_dir.display(), "Buddy starting");
+    if from_file {
+        tracing::info!("settings: {}", config_path.display());
+    } else {
+        tracing::info!(
+            "no {}; using defaults (run `buddy init-config` to create it)",
+            config_path.display()
+        );
+    }
+
+    if !buddy_win::per_monitor_v2() {
+        tracing::error!("Per-Monitor-V2 DPI awareness is not active; the manifest is missing");
+        return ExitCode::from(exit::NO_DPI);
+    }
+    tracing::info!("DPI awareness: Per-Monitor-V2");
+
+    let _instance = match SingleInstance::acquire() {
+        Ok(i) => i,
+        Err(InstanceError::AlreadyRunning) => {
+            tracing::error!("Buddy is already running");
+            return ExitCode::from(exit::ALREADY_RUNNING);
+        }
+        Err(e) => {
+            tracing::error!("{e}");
+            return ExitCode::from(exit::OTHER);
+        }
+    };
+
+    let supervisor = Arc::new(Supervisor::new());
+    let sup = supervisor.clone();
+    let hotkey = match HotkeyThread::spawn(config.hotkeys.stop, move |press| {
+        // Cancel first; everything else is reporting.
+        let stop = sup.stop(StopReason::Hotkey);
+        tracing::info!(
+            generation = stop.generation,
+            queued_ms = press.queued.as_millis(),
+            cancel_us = stop.at.duration_since(press.received).as_micros(),
+            "stop"
+        );
+    }) {
+        Ok(h) => h,
+        Err(e @ HotkeyError::Taken(_)) => {
+            tracing::error!("{e} (edit [hotkeys] stop in {})", config_path.display());
+            return ExitCode::from(exit::HOTKEY);
+        }
+        Err(e) => {
+            tracing::error!("{e}");
+            return ExitCode::from(exit::HOTKEY);
+        }
+    };
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            tracing::error!("can't start the async runtime: {e}");
+            return ExitCode::from(exit::OTHER);
+        }
+    };
+    let burning = Arc::new(AtomicBool::new(false));
+    let burners = if simulate_load {
+        burn_all_cores(&burning)
+    } else {
+        Vec::new()
+    };
+
+    runtime.block_on(async {
+        if simulate_load {
+            tokio::spawn(dummy_task(supervisor.clone()));
+        }
+        let _watcher = match watch::watch(config_path) {
+            Ok((watcher, mut changes)) => {
+                let path = config_path.to_owned();
+                let mut current = config;
+                tokio::spawn(async move {
+                    while let Some(next) = watch::next_valid(&path, &mut changes).await {
+                        current = apply(&current, next, &hotkey, &logging);
+                    }
+                    drop((hotkey, logging));
+                });
+                Some(watcher)
+            }
+            Err(e) => {
+                tracing::info!("not watching settings ({e}); changes need a restart");
+                // Keep the hotkey alive for the whole run.
+                tokio::spawn(async move {
+                    std::future::pending::<()>().await;
+                    drop((hotkey, logging));
+                });
+                None
+            }
+        };
+        tracing::info!("ready. Press Ctrl+C in this window to quit");
+        let _ = tokio::signal::ctrl_c().await;
+        supervisor.stop(StopReason::Shutdown);
+        tracing::info!("Buddy stopped");
+    });
+    burning.store(true, Ordering::Relaxed);
+    for b in burners {
+        let _ = b.join();
+    }
+    // Dropping the runtime ends the watcher task, which releases the hotkey.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    ExitCode::SUCCESS
+}
+
+/// Applies what changed and returns the settings actually in force: a shortcut
+/// Windows refused is not recorded as active.
+fn apply(
+    current: &Config,
+    next: Config,
+    hotkey: &HotkeyThread,
+    logging: &logging::Logging,
+) -> Config {
+    if next == *current {
+        return next;
+    }
+    let mut applied = next;
+    if applied.hotkeys.stop != current.hotkeys.stop
+        && let Err(e) = hotkey.rebind(applied.hotkeys.stop)
+    {
+        tracing::error!("{e}; the stop shortcut stays {}", current.hotkeys.stop);
+        applied.hotkeys.stop = current.hotkeys.stop;
+    }
+    if applied.log.level != current.log.level {
+        logging.set_level(applied.log.level);
+        tracing::info!(level = applied.log.level.as_str(), "log level changed");
+    }
+    tracing::info!("settings reloaded");
+    applied
+}
+
+fn burn_all_cores(stop: &Arc<AtomicBool>) -> Vec<std::thread::JoinHandle<()>> {
+    let n = std::thread::available_parallelism().map_or(4, |n| n.get());
+    tracing::warn!(threads = n, "simulating full CPU load");
+    (0..n)
+        .map(|_| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut x = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+                }
+            })
+        })
+        .collect()
+}
+
+/// Stands in for real work until M2: waits to be stopped, reports how long the
+/// stop took to reach it, then starts again.
+async fn dummy_task(sup: Arc<Supervisor>) {
+    loop {
+        let token = sup.token();
+        tracing::info!("dummy task running; press the stop hotkey");
+        token.cancelled().await;
+        if let Some(stop) = sup.last_stop().filter(|s| s.reason == StopReason::Hotkey) {
+            tracing::info!(
+                reached_us = stop.at.elapsed().as_micros(),
+                "dummy task stopped"
+            );
+        } else {
+            return;
+        }
+    }
+}

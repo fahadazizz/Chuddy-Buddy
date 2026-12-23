@@ -1,0 +1,187 @@
+//! `buddy.toml`: every user setting. Unknown keys and invalid values are errors,
+//! so a typo can never silently fall back to a default.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::hotkey::Chord;
+
+/// The file `buddy init-config` writes. A test keeps it equal to `Config::default()`.
+pub const DEFAULT_TOML: &str = r#"# Buddy settings. Changes apply while Buddy runs; an invalid edit is rejected
+# and the previous settings stay in force (see the log).
+
+[hotkeys]
+# Stops whatever Buddy is doing, immediately. Needs Ctrl, Alt or Win unless it
+# is Pause or F13-F24.
+stop = "Ctrl+Alt+Backspace"
+
+[log]
+# error, warn, info, debug or trace. The BUDDY_LOG environment variable overrides it.
+level = "info"
+"#;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Config {
+    pub hotkeys: Hotkeys,
+    pub log: Log,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Hotkeys {
+    #[serde(with = "chord_text")]
+    pub stop: Chord,
+}
+
+impl Default for Hotkeys {
+    fn default() -> Self {
+        Self {
+            stop: "Ctrl+Alt+Backspace"
+                .parse()
+                .expect("default stop chord is valid"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Log {
+    pub level: LogLevel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LogLevel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Trace => "trace",
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("no config file at {0}")]
+    NotFound(PathBuf),
+    #[error("can't read {path}: {source}")]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("invalid config in {path}: {message}")]
+    Invalid { path: PathBuf, message: String },
+}
+
+impl Config {
+    /// Parses and validates TOML text. `origin` only labels errors.
+    pub fn from_toml(text: &str, origin: &Path) -> Result<Self, ConfigError> {
+        toml::from_str(text).map_err(|e| ConfigError::Invalid {
+            path: origin.to_owned(),
+            message: e.to_string(),
+        })
+    }
+
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::from_toml(&text, path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(ConfigError::NotFound(path.to_owned()))
+            }
+            Err(source) => Err(ConfigError::Read {
+                path: path.to_owned(),
+                source,
+            }),
+        }
+    }
+}
+
+mod chord_text {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    use crate::hotkey::Chord;
+
+    pub fn serialize<S: Serializer>(c: &Chord, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(c)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Chord, D::Error> {
+        let text = String::deserialize(d)?;
+        text.parse()
+            .map_err(|e| D::Error::custom(format!("{text:?}: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<Config, ConfigError> {
+        Config::from_toml(text, Path::new("test.toml"))
+    }
+
+    #[test]
+    fn default_file_matches_default_config() {
+        assert_eq!(parse(DEFAULT_TOML).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn empty_file_means_defaults() {
+        assert_eq!(parse("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn reads_values() {
+        let c = parse("[hotkeys]\nstop = \"Pause\"\n[log]\nlevel = \"debug\"\n").unwrap();
+        assert_eq!(c.hotkeys.stop.to_string(), "Pause");
+        assert_eq!(c.log.level, LogLevel::Debug);
+    }
+
+    #[test]
+    fn rejects_typos_and_bad_values() {
+        for bad in [
+            "[hotkeys]\nstpo = \"Pause\"\n",
+            "[hotkey]\nstop = \"Pause\"\n",
+            "[hotkeys]\nstop = \"Shift+A\"\n",
+            "[hotkeys]\nstop = 5\n",
+            "[log]\nlevel = \"loud\"\n",
+            "not toml at all = = =",
+        ] {
+            let err = parse(bad).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Invalid { .. }),
+                "{bad:?} gave {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_chord_error_names_the_problem() {
+        let err = parse("[hotkeys]\nstop = \"Shift+A\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Shift+A") && err.contains("needs Ctrl"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn missing_file_is_distinguished() {
+        let err = Config::load(Path::new("definitely/not/here/buddy.toml")).unwrap_err();
+        assert!(matches!(err, ConfigError::NotFound(_)));
+    }
+}
