@@ -134,6 +134,7 @@ name = "buddy-win"
 version = "0.1.0"
 dependencies = [
  "buddy-core",
+ "image",
  "serde",
  "thiserror",
  "tokio",

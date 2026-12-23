@@ -263,6 +263,60 @@ pub fn select(nodes: &[UiNode], visible: Rect, limit: usize) -> Selection {
     }
 }
 
+/// Text the app itself reports through UI Automation: exact, unlike text
+/// read from pixels.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TextItem {
+    pub text: String,
+    /// The visible part, in physical virtual-desktop pixels.
+    pub rect: Rect,
+}
+
+/// The visible static text of a window (labels, headings, paragraphs, prices)
+/// in reading order, at most `limit` items. Text that only repeats the name of
+/// a marked control is left out: the control already carries it. Returns the
+/// items and whether some were cut off by the limit.
+pub fn select_texts(
+    nodes: &[UiNode],
+    visible: Rect,
+    elements: &[Element],
+    limit: usize,
+) -> (Vec<TextItem>, bool) {
+    let mut out: Vec<TextItem> = Vec::new();
+    for n in nodes {
+        if !matches!(n.role, Role::Text | Role::Header) || n.offscreen {
+            continue;
+        }
+        let text = n.name.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let Some(rect) = n.rect.intersect(visible) else {
+            continue;
+        };
+        if rect.w < MIN_SIDE || rect.h < MIN_SIDE {
+            continue;
+        }
+        let lower = text.to_lowercase();
+        let labels_a_control = elements
+            .iter()
+            .any(|e| e.rect.contains(rect.center()) && e.name.to_lowercase().contains(&lower));
+        let duplicate = out
+            .iter()
+            .any(|t| t.text == text && t.rect.near(rect, SAME_BOX_TOLERANCE));
+        if !labels_a_control && !duplicate {
+            out.push(TextItem {
+                text: text.to_owned(),
+                rect,
+            });
+        }
+    }
+    out.sort_by_key(|t| (t.rect.y / 12, t.rect.x, t.rect.y));
+    let truncated = out.len() > limit;
+    out.truncate(limit);
+    (out, truncated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,6 +652,130 @@ mod tests {
         strip.actions.invoke = true;
         let nodes = vec![node(Role::Window, "App", SCREEN, None, 0), shell, strip];
         assert!(select(&nodes, SCREEN, 100).elements.is_empty());
+    }
+
+    fn button(id: u32, name: &str, rect: Rect) -> Element {
+        Element {
+            id,
+            role: Role::Button,
+            name: name.into(),
+            rect,
+            enabled: true,
+            focused: false,
+            password: false,
+            actions: Actions::default(),
+            value: None,
+            checked: None,
+            node: 0,
+        }
+    }
+
+    #[test]
+    fn app_text_is_kept_exactly_in_reading_order() {
+        let mut hidden = node(
+            Role::Text,
+            "Scrolled away",
+            Rect::new(10, 10, 100, 20),
+            Some(0),
+            1,
+        );
+        hidden.offscreen = true;
+        let nodes = vec![
+            node(Role::Window, "Shop", SCREEN, None, 0),
+            node(
+                Role::Text,
+                "Total $1,284.50",
+                Rect::new(400, 200, 120, 20),
+                Some(0),
+                1,
+            ),
+            node(
+                Role::Header,
+                "Your order",
+                Rect::new(10, 100, 200, 30),
+                Some(0),
+                1,
+            ),
+            node(Role::Text, "   ", Rect::new(10, 300, 100, 20), Some(0), 1),
+            node(
+                Role::Text,
+                "Elsewhere",
+                Rect::new(1200, 300, 100, 20),
+                Some(0),
+                1,
+            ),
+            node(
+                Role::Text,
+                "21\u{b0}C",
+                Rect::new(10, 200, 40, 20),
+                Some(0),
+                1,
+            ),
+            hidden,
+        ];
+        let (texts, truncated) = select_texts(&nodes, SCREEN, &[], 100);
+        let got: Vec<_> = texts.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(got, ["Your order", "21\u{b0}C", "Total $1,284.50"]);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn a_label_that_names_its_control_is_left_to_the_control() {
+        let nodes = vec![
+            node(Role::Window, "App", SCREEN, None, 0),
+            node(
+                Role::Button,
+                "Save changes",
+                Rect::new(10, 10, 120, 30),
+                Some(0),
+                1,
+            ),
+            node(
+                Role::Text,
+                "Save changes",
+                Rect::new(20, 15, 90, 20),
+                Some(1),
+                2,
+            ),
+            node(
+                Role::Text,
+                "Unsaved: 3 files",
+                Rect::new(200, 15, 120, 20),
+                Some(0),
+                1,
+            ),
+        ];
+        let elements = [button(1, "Save changes", Rect::new(10, 10, 120, 30))];
+        let (texts, _) = select_texts(&nodes, SCREEN, &elements, 100);
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].text, "Unsaved: 3 files");
+    }
+
+    #[test]
+    fn repeated_text_nodes_are_listed_once_and_the_limit_is_reported() {
+        let mut nodes = vec![node(Role::Window, "App", SCREEN, None, 0)];
+        for _ in 0..2 {
+            nodes.push(node(
+                Role::Text,
+                "Inbox",
+                Rect::new(10, 10, 60, 20),
+                Some(0),
+                1,
+            ));
+        }
+        for i in 0..5 {
+            nodes.push(node(
+                Role::Text,
+                &format!("row {i}"),
+                Rect::new(10, 50 + i * 30, 60, 20),
+                Some(0),
+                1,
+            ));
+        }
+        let (texts, truncated) = select_texts(&nodes, SCREEN, &[], 3);
+        let got: Vec<_> = texts.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(got, ["Inbox", "row 0", "row 1"]);
+        assert!(truncated);
     }
 
     #[test]

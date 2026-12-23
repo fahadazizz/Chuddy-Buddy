@@ -85,7 +85,13 @@ async fn capture_uia_and_ocr_work_on_this_desktop() {
     let frame = capturer.monitor(&monitors[0]).await.unwrap();
     for factor in [1, 2] {
         let t = Instant::now();
-        let lines = reader.read(frame.clone(), factor).await.expect("ocr");
+        let lines = reader
+            .read(
+                frame.clone(),
+                buddy_win::Prep::scaled(factor, buddy_win::Filter::Nearest),
+            )
+            .await
+            .expect("ocr");
         let words: usize = lines.iter().map(|l| l.words.len()).sum();
         eprintln!(
             "ocr x{factor}: {} lines, {words} words in {:?}",

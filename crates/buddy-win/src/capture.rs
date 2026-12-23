@@ -29,6 +29,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::core::{Interface, factory};
 
+use crate::com::Mta;
 use crate::display::Monitor;
 use crate::worker::{Worker, WorkerError};
 
@@ -64,6 +65,29 @@ impl Frame {
         )
     }
 
+    /// The part of the frame inside `area` (virtual-desktop pixels), keeping
+    /// its screen position. None when they don't overlap.
+    pub fn crop(&self, area: Rect) -> Option<Frame> {
+        let r = self.screen_rect().intersect(area)?;
+        let (x0, y0) = (
+            (r.x - self.origin.x) as usize,
+            (r.y - self.origin.y) as usize,
+        );
+        let stride = self.width as usize * 4;
+        let mut bgra = Vec::with_capacity(r.w as usize * r.h as usize * 4);
+        for y in y0..y0 + r.h as usize {
+            let start = y * stride + x0 * 4;
+            bgra.extend_from_slice(&self.bgra[start..start + r.w as usize * 4]);
+        }
+        Some(Frame {
+            width: r.w as u32,
+            height: r.h as u32,
+            bgra,
+            origin: Point { x: r.x, y: r.y },
+            captured_at: self.captured_at,
+        })
+    }
+
     /// BGRA of the pixel at a virtual-desktop position, if it is in the frame.
     pub fn pixel_at(&self, p: Point) -> Option<[u8; 4]> {
         if !self.screen_rect().contains(p) {
@@ -94,9 +118,14 @@ struct Device {
     d3d: ID3D11Device,
     context: ID3D11DeviceContext,
     winrt: IDirect3DDevice,
+    /// Last: leaves the apartment after the WinRT device is released.
+    _com: Mta,
 }
 
 fn create_device() -> Result<Device, String> {
+    // WinRT capture objects live in the multithreaded apartment; join it
+    // explicitly rather than rely on the implicit one.
+    let com = Mta::enter().map_err(|e| e.to_string())?;
     if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
         return Err("Windows.Graphics.Capture is not supported on this system".into());
     }
@@ -129,6 +158,7 @@ fn create_device() -> Result<Device, String> {
                     d3d,
                     context,
                     winrt,
+                    _com: com,
                 });
             }
             (Err(e), ..) => last = e.to_string(),
@@ -259,5 +289,33 @@ impl Capturer {
                 grab(dev, &m, FRAME_WAIT)
             })
             .await?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crop_keeps_pixels_and_screen_position() {
+        // 4x3 frame at (-10, 5); pixel value = x + 10 * y in the blue channel.
+        let mut bgra = Vec::new();
+        for y in 0..3u8 {
+            for x in 0..4u8 {
+                bgra.extend_from_slice(&[x + 10 * y, 0, 0, 255]);
+            }
+        }
+        let f = Frame {
+            width: 4,
+            height: 3,
+            bgra,
+            origin: Point { x: -10, y: 5 },
+            captured_at: Instant::now(),
+        };
+        let c = f.crop(Rect::new(-9, 6, 2, 5)).unwrap(); // clipped to 2x2
+        assert_eq!((c.width, c.height, c.origin), (2, 2, Point { x: -9, y: 6 }));
+        assert_eq!(c.pixel_at(Point { x: -9, y: 6 }).unwrap()[0], 11);
+        assert_eq!(c.pixel_at(Point { x: -8, y: 7 }).unwrap()[0], 22);
+        assert!(f.crop(Rect::new(100, 100, 5, 5)).is_none());
     }
 }

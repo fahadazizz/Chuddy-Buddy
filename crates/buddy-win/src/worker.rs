@@ -3,11 +3,16 @@
 //! it. If a call doesn't finish in time, the caller gets `Timeout` and the next
 //! call starts a fresh thread, so one frozen app can't freeze Buddy. A stuck
 //! thread exits by itself once its call returns.
+//!
+//! Dropping a worker shuts its threads down and waits (briefly) until they
+//! have released their OS objects. Without that wait the process can exit
+//! while a thread is still releasing COM objects, which crashed or hung the
+//! process at exit (tests/clean_exit.rs).
 
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
@@ -24,12 +29,30 @@ pub enum WorkerError {
 type Job<S> = Box<dyn FnOnce(Result<&mut S, &str>) + Send>;
 type Init<S> = Arc<dyn Fn() -> Result<S, String> + Send + Sync>;
 
+/// Longest a dropped worker waits for its threads to release their state.
+/// Only a thread stuck inside a frozen OS call takes this long.
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+
+/// A running thread: its job queue, and a channel that closes once the thread
+/// has dropped its state and is about to end.
+struct Thread<S> {
+    jobs: mpsc::Sender<Job<S>>,
+    done: mpsc::Receiver<()>,
+}
+
+struct Threads<S> {
+    /// Tagged with a generation so a retired thread can't knock out its replacement.
+    generation: u64,
+    live: Option<Thread<S>>,
+    /// Threads replaced after a timeout, panic or failed start; still waited
+    /// for (briefly) when the worker is dropped.
+    retired: Vec<mpsc::Receiver<()>>,
+}
+
 pub struct Worker<S> {
     name: &'static str,
     init: Init<S>,
-    /// The current thread's queue, tagged with a generation so a retired
-    /// thread can't knock out its replacement.
-    live: Mutex<(u64, Option<mpsc::Sender<Job<S>>>)>,
+    threads: Mutex<Threads<S>>,
 }
 
 impl<S> fmt::Debug for Worker<S> {
@@ -47,40 +70,54 @@ impl<S: 'static> Worker<S> {
         Self {
             name,
             init: Arc::new(init),
-            live: Mutex::new((0, None)),
+            threads: Mutex::new(Threads {
+                generation: 0,
+                live: None,
+                retired: Vec::new(),
+            }),
         }
     }
 
     fn sender(&self) -> Result<(u64, mpsc::Sender<Job<S>>), WorkerError> {
-        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(tx) = live.1.as_ref() {
-            return Ok((live.0, tx.clone()));
+        let mut t = self.threads.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(live) = t.live.as_ref() {
+            return Ok((t.generation, live.jobs.clone()));
         }
-        let (tx, rx) = mpsc::channel::<Job<S>>();
+        let (jobs, queue) = mpsc::channel::<Job<S>>();
+        let (finished, done) = mpsc::channel::<()>();
         let init = self.init.clone();
         std::thread::Builder::new()
             .name(format!("buddy-{}", self.name))
             .spawn(move || {
                 let mut state = init();
                 // Ends when every sender is gone: the worker was replaced or dropped.
-                for job in rx {
+                for job in queue {
                     match &mut state {
                         Ok(s) => job(Ok(s)),
                         Err(e) => job(Err(e)),
                     }
                 }
+                // Release the OS objects here, on their own thread, and only
+                // then report that this thread is done.
+                drop(state);
+                drop(finished);
             })
             .map_err(|_| WorkerError::Crashed { name: self.name })?;
-        live.0 += 1;
-        live.1 = Some(tx.clone());
-        Ok((live.0, tx))
+        t.generation += 1;
+        t.live = Some(Thread {
+            jobs: jobs.clone(),
+            done,
+        });
+        Ok((t.generation, jobs))
     }
 
     /// Forget the current thread; the next call starts a new one.
     fn retire(&self, generation: u64) {
-        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
-        if live.0 == generation {
-            live.1 = None;
+        let mut t = self.threads.lock().unwrap_or_else(|p| p.into_inner());
+        if t.generation == generation
+            && let Some(old) = t.live.take()
+        {
+            t.retired.push(old.done);
         }
     }
 
@@ -127,6 +164,34 @@ impl<S: 'static> Worker<S> {
             self.retire(generation);
         }
         outcome
+    }
+}
+
+impl<S> Drop for Worker<S> {
+    fn drop(&mut self) {
+        let t = self.threads.get_mut().unwrap_or_else(|p| p.into_inner());
+        let mut waiting = std::mem::take(&mut t.retired);
+        if let Some(live) = t.live.take() {
+            // Closing the queue ends the thread's loop.
+            drop(live.jobs);
+            waiting.push(live.done);
+        }
+        let deadline = Instant::now() + SHUTDOWN_WAIT;
+        let mut stuck = 0;
+        for done in waiting {
+            let left = deadline.saturating_duration_since(Instant::now());
+            // Disconnected means the thread has released its state.
+            if let Err(mpsc::RecvTimeoutError::Timeout) = done.recv_timeout(left) {
+                stuck += 1;
+            }
+        }
+        if stuck > 0 {
+            tracing::warn!(
+                worker = self.name,
+                stuck,
+                "threads still busy at shutdown (inside a frozen OS call)"
+            );
+        }
     }
 }
 
@@ -196,6 +261,47 @@ mod tests {
         assert!(matches!(err, Err(WorkerError::Crashed { .. })));
         assert_eq!(w.run(Duration::from_secs(1), |n| *n).await, Ok(0));
         assert_eq!(starts.load(Ordering::SeqCst), 2);
+    }
+
+    /// State that takes a while to release, like a COM object graph.
+    struct SlowToRelease(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for SlowToRelease {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(200));
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_a_worker_waits_until_its_state_is_released() {
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r = released.clone();
+        let w = Worker::new("slow", move || Ok(SlowToRelease(r.clone())));
+        w.run(Duration::from_secs(1), |_| ()).await.unwrap();
+        drop(w);
+        assert!(
+            released.load(Ordering::SeqCst),
+            "drop returned before the state was released"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_a_worker_with_a_stuck_thread_gives_up_after_the_wait() {
+        let (w, _) = counting();
+        let err = w
+            .run(Duration::from_millis(50), |_| {
+                std::thread::sleep(Duration::from_secs(10))
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WorkerError::Timeout { .. }));
+        let t = Instant::now();
+        drop(w);
+        let took = t.elapsed();
+        assert!(
+            took >= SHUTDOWN_WAIT && took < SHUTDOWN_WAIT + Duration::from_millis(500),
+            "{took:?}"
+        );
     }
 
     #[tokio::test]

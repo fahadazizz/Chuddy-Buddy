@@ -3,12 +3,12 @@
 
 use std::time::Duration;
 
+use crate::com::Mta;
 use buddy_core::Rect;
 use serde::Serialize;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Security::Cryptography::CryptographicBuffer;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
 use crate::capture::Frame;
 use crate::worker::{Worker, WorkerError};
@@ -41,13 +41,12 @@ struct Engine {
     engine: OcrEngine,
     language: String,
     max_dimension: u32,
+    /// Last: leaves the apartment after the engine is released.
+    _com: Mta,
 }
 
 fn init() -> Result<Engine, String> {
-    // SAFETY: this worker thread joins the MTA once, before any WinRT call.
-    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
-        .ok()
-        .map_err(|e| e.to_string())?;
+    let com = Mta::enter().map_err(|e| e.to_string())?;
     let engine = OcrEngine::TryCreateFromUserProfileLanguages().map_err(|_| {
         "no OCR language is installed; add one under Settings > Time & language > Language"
             .to_owned()
@@ -62,31 +61,87 @@ fn init() -> Result<Engine, String> {
         engine,
         language,
         max_dimension,
+        _com: com,
     })
 }
 
-/// Nearest-neighbour enlargement, for re-reading a small region.
-fn upscale(frame: &Frame, factor: u32) -> (u32, u32, Vec<u8>) {
-    if factor <= 1 {
-        return (frame.width, frame.height, frame.bgra.clone());
-    }
-    let (w, h) = (frame.width * factor, frame.height * factor);
-    let src_stride = frame.width as usize * 4;
-    let mut out = vec![0u8; w as usize * h as usize * 4];
-    for y in 0..h as usize {
-        let sy = y / factor as usize;
-        let src = &frame.bgra[sy * src_stride..(sy + 1) * src_stride];
-        let dst = &mut out[y * w as usize * 4..(y + 1) * w as usize * 4];
-        for (x, px) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let sx = x / factor as usize * 4;
-            px.copy_from_slice(&src[sx..sx + 4]);
-        }
-    }
-    (w, h, out)
+/// How an image is resampled when it is enlarged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Filter {
+    Nearest,
+    Bilinear,
+    CatmullRom,
+    Lanczos3,
 }
 
-fn recognize(engine: &Engine, frame: &Frame, factor: u32) -> Result<Vec<OcrLine>, OcrError> {
-    let (w, h, pixels) = upscale(frame, factor);
+/// How a frame is prepared before recognition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Prep {
+    /// Enlargement factor, 1 to 4.
+    pub scale: u32,
+    pub filter: Filter,
+    /// Convert to grey first.
+    pub gray: bool,
+}
+
+impl Prep {
+    /// As captured.
+    pub const RAW: Prep = Prep {
+        scale: 1,
+        filter: Filter::Nearest,
+        gray: false,
+    };
+
+    /// For a whole screen. On 1,440 known lines (5 fonts, 8-14 pt, light and
+    /// dark; tests/ocr_bench.rs) it read 94.2 % of characters and 79.5 % of
+    /// number/symbol tokens exactly, against 83.0 % and 65.9 % as captured, in
+    /// about 0.4 s. 3x was only 1-2 points better for twice the time; nearest-
+    /// neighbour enlargement was far worse than smooth filters.
+    pub const SCREEN: Prep = Prep {
+        scale: 2,
+        filter: Filter::CatmullRom,
+        gray: false,
+    };
+
+    pub const fn scaled(scale: u32, filter: Filter) -> Prep {
+        Prep {
+            scale,
+            filter,
+            gray: false,
+        }
+    }
+}
+
+fn prepare(frame: &Frame, prep: Prep) -> (u32, u32, Vec<u8>) {
+    let mut pixels = frame.bgra.clone();
+    if prep.gray {
+        for px in pixels.as_chunks_mut::<4>().0 {
+            // Rec. 601 luma on BGRA.
+            let l = ((px[2] as u32 * 299 + px[1] as u32 * 587 + px[0] as u32 * 114) / 1000) as u8;
+            *px = [l, l, l, 255];
+        }
+    }
+    let scale = prep.scale.clamp(1, 4);
+    if scale == 1 {
+        return (frame.width, frame.height, pixels);
+    }
+    let (w, h) = (frame.width * scale, frame.height * scale);
+    let img = image::RgbaImage::from_raw(frame.width, frame.height, pixels)
+        .expect("frame size matches its buffer");
+    let filter = match prep.filter {
+        Filter::Nearest => image::imageops::FilterType::Nearest,
+        Filter::Bilinear => image::imageops::FilterType::Triangle,
+        Filter::CatmullRom => image::imageops::FilterType::CatmullRom,
+        Filter::Lanczos3 => image::imageops::FilterType::Lanczos3,
+    };
+    // The channel order doesn't matter to resampling, so BGRA passes as RGBA.
+    let big = image::imageops::resize(&img, w, h, filter);
+    (w, h, big.into_raw())
+}
+
+fn recognize(engine: &Engine, frame: &Frame, prep: Prep) -> Result<Vec<OcrLine>, OcrError> {
+    let (w, h, pixels) = prepare(frame, prep);
+    let factor = w / frame.width.max(1);
     if w.max(h) > engine.max_dimension {
         return Err(OcrError::TooLarge(w.max(h), engine.max_dimension));
     }
@@ -164,13 +219,10 @@ impl Reader {
             .await?)
     }
 
-    /// Text lines in `frame`. Use `upscale` 1 for a whole screen; 2-3 only for
-    /// a small crop (see the measurements in tests/known_window.rs).
-    pub async fn read(&self, frame: Frame, upscale: u32) -> Result<Vec<OcrLine>, OcrError> {
+    /// Text lines in `frame`, prepared as `prep` says.
+    pub async fn read(&self, frame: Frame, prep: Prep) -> Result<Vec<OcrLine>, OcrError> {
         self.worker
-            .run(Duration::from_secs(8), move |e| {
-                recognize(e, &frame, upscale.clamp(1, 3))
-            })
+            .run(Duration::from_secs(8), move |e| recognize(e, &frame, prep))
             .await?
     }
 }

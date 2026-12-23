@@ -8,13 +8,12 @@ use std::time::{Duration, Instant};
 
 use buddy_core::{Rect, Role};
 use serde::Serialize;
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
 use windows::core::Interface;
 
+use crate::com::Mta;
 use crate::display::Handle;
 use crate::worker::{Worker, WorkerError};
 
@@ -78,11 +77,15 @@ pub enum UiaError {
 
 /// Longest text value kept per control; enough to see what's typed in a field.
 const MAX_VALUE_CHARS: usize = 200;
-const MAX_NAME_CHARS: usize = 160;
+/// Static text nodes carry whole paragraphs in their name, so names are kept
+/// long; whoever shows them to a model shortens them there.
+const MAX_NAME_CHARS: usize = 1000;
 
 struct Uia {
     automation: IUIAutomation,
     cache: IUIAutomationCacheRequest,
+    /// Last: leaves the apartment after the UIA objects are released.
+    _com: Mta,
 }
 
 const PROPERTIES: [UIA_PROPERTY_ID; 17] = [
@@ -107,9 +110,7 @@ const PROPERTIES: [UIA_PROPERTY_ID; 17] = [
 
 fn init() -> Result<Uia, String> {
     let made = (|| -> windows::core::Result<Uia> {
-        // SAFETY: this worker thread joins the multithreaded apartment once,
-        // before any COM call, and stays in it for its whole life.
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+        let com = Mta::enter()?;
         // SAFETY: standard in-process COM activation of the UIA client.
         let automation: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)? };
@@ -134,7 +135,11 @@ fn init() -> Result<Uia, String> {
             cache.SetAutomationElementMode(AutomationElementMode_None)?;
             cache
         };
-        Ok(Uia { automation, cache })
+        Ok(Uia {
+            automation,
+            cache,
+            _com: com,
+        })
     })();
     made.map_err(|e| format!("UI Automation is unavailable: {e}"))
 }

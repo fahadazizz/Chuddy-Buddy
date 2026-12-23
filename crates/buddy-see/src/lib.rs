@@ -11,31 +11,32 @@ use std::time::{Duration, Instant};
 
 use buddy_core::Rect;
 use buddy_win::{
-    Automation, Capturer, Frame, Monitor, OcrLine, Reader, WindowInfo, foreground_window, monitors,
+    Automation, Capturer, Frame, Monitor, OcrLine, Prep, Reader, WindowInfo, foreground_window,
+    monitors,
 };
 use serde::Serialize;
 
-pub use select::{Element, Selection, select};
+pub use select::{Element, Selection, TextItem, select, select_texts};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
     /// Read text with OCR too (slower; needed where UI Automation is blind).
     pub ocr: bool,
-    /// OCR upscale factor. 1 is best for a whole screen: on 9-12 pt UI text it
-    /// read 97.5 % of characters in 0.12 s, where 2x read 95.0 % in 0.73 s and
-    /// 3x 98.8 % in 1.8 s (tests/known_window.rs). Upscaling pays off only for
-    /// a small region re-read.
-    pub ocr_upscale: u32,
+    /// How the screen is prepared for OCR; see [`Prep::SCREEN`].
+    pub ocr_prep: Prep,
     /// Most controls to number.
     pub element_limit: usize,
+    /// Most app text items to keep.
+    pub text_limit: usize,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
             ocr: true,
-            ocr_upscale: 1,
+            ocr_prep: Prep::SCREEN,
             element_limit: 300,
+            text_limit: 400,
         }
     }
 }
@@ -58,8 +59,13 @@ pub struct Observation {
     pub elements: Vec<Element>,
     /// More controls were present than were numbered.
     pub elements_truncated: bool,
-    /// OCR lines not already covered by a control's name.
-    pub texts: Vec<OcrLine>,
+    /// Static text the app reports through UI Automation. Exact.
+    pub app_texts: Vec<TextItem>,
+    /// Text read from pixels where the app reports none (images, canvases,
+    /// other windows). Approximate: Windows OCR gets about 1 in 5 number or
+    /// symbol tokens wrong on small UI text, and a second read can't tell
+    /// which (tests/ocr_bench.rs).
+    pub ocr_texts: Vec<OcrLine>,
     pub timings: Timings,
     /// Why parts of the picture may be missing, in plain words.
     pub warnings: Vec<String>,
@@ -95,16 +101,32 @@ fn ms(d: Duration) -> f64 {
     (d.as_secs_f64() * 10_000.0).round() / 10.0
 }
 
-/// True when the OCR line just repeats a control's own label.
-fn covered(line: &OcrLine, elements: &[Element]) -> bool {
-    let text = line.text.to_lowercase();
-    let c = line.rect.center();
-    elements.iter().any(|e| {
-        e.rect.contains(c) && !e.name.is_empty() && {
-            let name = e.name.to_lowercase();
-            name.contains(&text) || text.contains(&name)
-        }
-    })
+/// The OCR lines that add something: not inside text the app reports exactly,
+/// and not just repeating a control's own label.
+fn ocr_only(lines: Vec<OcrLine>, elements: &[Element], app_texts: &[TextItem]) -> Vec<OcrLine> {
+    lines
+        .into_iter()
+        .filter(|line| {
+            let c = line.rect.center();
+            let text = line.text.to_lowercase();
+            let in_app_text = app_texts.iter().any(|t| t.rect.contains(c));
+            let names_a_control = elements.iter().any(|e| {
+                e.rect.contains(c) && !e.name.is_empty() && {
+                    let name = e.name.to_lowercase();
+                    name.contains(&text) || text.contains(&name)
+                }
+            });
+            !in_app_text && !names_a_control
+        })
+        .collect()
+}
+
+/// Shortens long text for the model, on a character boundary.
+fn short(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_owned(),
+    }
 }
 
 impl Eyes {
@@ -138,10 +160,22 @@ impl Eyes {
             ));
         }
 
-        let capture = async {
+        // OCR starts as soon as the frame exists and runs alongside UI Automation.
+        let capture_and_read = async {
             let t = Instant::now();
             let frame = self.capturer.monitor(&monitor).await;
-            (frame, t.elapsed())
+            let capture_time = t.elapsed();
+            let text = match (&frame, options.ocr) {
+                (Ok(f), true) => {
+                    let t = Instant::now();
+                    Some((
+                        self.reader.read(f.clone(), options.ocr_prep).await,
+                        t.elapsed(),
+                    ))
+                }
+                _ => None,
+            };
+            (frame, capture_time, text)
         };
         let uia = async {
             let t = Instant::now();
@@ -164,13 +198,17 @@ impl Eyes {
             };
             (tree, t.elapsed())
         };
-        let ((frame, capture_time), (tree, uia_time)) = tokio::join!(capture, uia);
+        let ((frame, capture_time, text), (tree, uia_time)) = tokio::join!(capture_and_read, uia);
         let frame = frame?;
 
         let visible = readable
             .and_then(|w| w.rect.intersect(monitor.rect))
             .unwrap_or(Rect::new(0, 0, 0, 0));
-        let selection = match tree {
+        let empty = || Selection {
+            elements: Vec::new(),
+            truncated: false,
+        };
+        let (selection, app_texts) = match tree {
             Some(Ok(tree)) => {
                 if tree.truncated {
                     warnings.push(format!(
@@ -178,19 +216,26 @@ impl Eyes {
                         tree.nodes.len()
                     ));
                 }
-                select(&tree.nodes, visible, options.element_limit)
+                let selection = select(&tree.nodes, visible, options.element_limit);
+                let (texts, cut) = select_texts(
+                    &tree.nodes,
+                    visible,
+                    &selection.elements,
+                    options.text_limit,
+                );
+                if cut {
+                    warnings.push(format!(
+                        "only the first {} pieces of app text are listed",
+                        texts.len()
+                    ));
+                }
+                (selection, texts)
             }
             Some(Err(e)) => {
                 warnings.push(e.to_string());
-                Selection {
-                    elements: Vec::new(),
-                    truncated: false,
-                }
+                (empty(), Vec::new())
             }
-            None => Selection {
-                elements: Vec::new(),
-                truncated: false,
-            },
+            None => (empty(), Vec::new()),
         };
         if selection.truncated {
             warnings.push(format!(
@@ -199,21 +244,14 @@ impl Eyes {
             ));
         }
 
-        let mut texts = Vec::new();
-        let mut ocr_time = Duration::ZERO;
-        if options.ocr {
-            let t = Instant::now();
-            match self.reader.read(frame.clone(), options.ocr_upscale).await {
-                Ok(lines) => {
-                    texts = lines
-                        .into_iter()
-                        .filter(|l| !covered(l, &selection.elements))
-                        .collect()
-                }
-                Err(e) => warnings.push(e.to_string()),
+        let (ocr_texts, ocr_time) = match text {
+            Some((Ok(lines), t)) => (ocr_only(lines, &selection.elements, &app_texts), t),
+            Some((Err(e), t)) => {
+                warnings.push(e.to_string());
+                (Vec::new(), t)
             }
-            ocr_time = t.elapsed();
-        }
+            None => (Vec::new(), Duration::ZERO),
+        };
 
         Ok(Observation {
             monitor,
@@ -221,7 +259,8 @@ impl Eyes {
             frame,
             elements: selection.elements,
             elements_truncated: selection.truncated,
-            texts,
+            app_texts,
+            ocr_texts,
             timings: Timings {
                 capture_ms: ms(capture_time),
                 uia_ms: ms(uia_time),
@@ -280,7 +319,7 @@ impl Observation {
                 "[{}] {} \"{}\" at ({}, {})",
                 e.id,
                 e.role.as_str(),
-                e.name,
+                short(&e.name, 120),
                 c.x,
                 c.y
             );
@@ -301,9 +340,20 @@ impl Observation {
             }
             out.push('\n');
         }
-        if !self.texts.is_empty() {
-            let _ = writeln!(out, "Other text on screen (OCR):");
-            for l in &self.texts {
+        if !self.app_texts.is_empty() {
+            let _ = writeln!(out, "Text in the window (exact, from the app):");
+            for t in &self.app_texts {
+                let c = t.rect.center();
+                let _ = writeln!(out, "\"{}\" at ({}, {})", short(&t.text, 400), c.x, c.y);
+            }
+        }
+        if !self.ocr_texts.is_empty() {
+            let _ = writeln!(
+                out,
+                "Text read from the screen image (approximate: numbers and symbols are often \
+                 misread; confirm before relying on an exact value):"
+            );
+            for l in &self.ocr_texts {
                 let c = l.rect.center();
                 let _ = writeln!(out, "\"{}\" at ({}, {})", l.text, c.x, c.y);
             }
@@ -312,5 +362,62 @@ impl Observation {
             let _ = writeln!(out, "Note: {w}");
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buddy_core::Role;
+    use buddy_win::{Actions, OcrWord};
+
+    fn line(text: &str, rect: Rect) -> OcrLine {
+        OcrLine {
+            text: text.into(),
+            rect,
+            words: vec![OcrWord {
+                text: text.into(),
+                rect,
+            }],
+        }
+    }
+
+    #[test]
+    fn ocr_is_kept_only_where_the_app_gives_no_text() {
+        let app_texts = [TextItem {
+            text: "Total $1,284.50".into(),
+            rect: Rect::new(100, 100, 200, 20),
+        }];
+        let elements = [Element {
+            id: 1,
+            role: Role::Button,
+            name: "Pay now".into(),
+            rect: Rect::new(100, 200, 100, 30),
+            enabled: true,
+            focused: false,
+            password: false,
+            actions: Actions::default(),
+            value: None,
+            checked: None,
+            node: 0,
+        }];
+        let lines = vec![
+            line("Total Sl,284.50", Rect::new(102, 102, 190, 16)), // misread copy of exact text
+            line("Pay now", Rect::new(110, 205, 60, 18)),          // a control's own label
+            line("Pay", Rect::new(110, 205, 30, 18)),              // part of that label
+            line("SALE 50% OFF", Rect::new(400, 300, 150, 30)),    // text in an image
+            line("$9", Rect::new(180, 205, 15, 18)), // inside a control, not its label
+        ];
+        let kept: Vec<_> = ocr_only(lines, &elements, &app_texts)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(kept, ["SALE 50% OFF", "$9"]);
+    }
+
+    #[test]
+    fn long_text_is_shortened_on_a_character_boundary() {
+        assert_eq!(short("21\u{b0}C today", 3), "21\u{b0}…");
+        assert_eq!(short("short", 10), "short");
     }
 }

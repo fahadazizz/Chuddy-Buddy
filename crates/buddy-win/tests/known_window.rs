@@ -6,7 +6,8 @@
 //! - In the captured frame, the 1 px ring just outside each control is the
 //!   magenta background and the ring just inside is not: boxes are exact.
 //! - OCR reads known 9 pt and 12 pt labels; accuracy per upscale is printed
-//!   and the default (1x) must reach 95 % of characters.
+//!   through the real capture path; `Prep::SCREEN` must reach 95 % of
+//!   characters. (UI Automation reads the same labels exactly; see above.)
 
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -372,12 +373,13 @@ async fn ocr_reads_known_labels() {
     let capturer = Capturer::new();
     let frame = frame_showing(&capturer, &window).await;
     let reader = Reader::new();
-    let default_factor = 1; // buddy_see::Options::default().ocr_upscale
-
-    let mut default_accuracy = 0.0;
-    for factor in [1, 2, 3] {
+    let mut accuracy_of = Vec::new();
+    for (name, prep) in [
+        ("raw", buddy_win::Prep::RAW),
+        ("screen", buddy_win::Prep::SCREEN),
+    ] {
         let t = Instant::now();
-        let lines = reader.read(frame.clone(), factor).await.unwrap();
+        let lines = reader.read(frame.clone(), prep).await.unwrap();
         let elapsed = t.elapsed();
         let (mut errors, mut chars) = (0, 0);
         for label in &window.labels {
@@ -389,23 +391,25 @@ async fn ocr_reads_known_labels() {
             let read = read.join(" ");
             let e = edit_distance(&read, &label.text);
             if e > 0 {
-                eprintln!("  x{factor} {:?} read as {:?}", label.text, read);
+                eprintln!("  {name}: {:?} read as {:?}", label.text, read);
             }
             errors += e;
             chars += label.text.chars().count();
         }
         let accuracy = 1.0 - errors as f64 / chars as f64;
         eprintln!(
-            "ocr x{factor}: {:.1} % of {chars} characters right in {elapsed:?}",
+            "ocr {name}: {:.1} % of {chars} characters right in {elapsed:?}",
             accuracy * 100.0
         );
-        if factor == default_factor {
-            default_accuracy = accuracy;
-        }
+        accuracy_of.push(accuracy);
     }
+    // Only the floor is asserted here. Six labels are too few to rank the
+    // preparations (one character decides it); that comparison is made on 192
+    // lines by ocr_bench::screen_preparation_keeps_its_measured_accuracy.
+    let screen = accuracy_of[1];
     assert!(
-        default_accuracy >= 0.95,
-        "default upscale x{default_factor} read only {:.1} %",
-        default_accuracy * 100.0
+        screen >= 0.95,
+        "Prep::SCREEN read only {:.1} %",
+        screen * 100.0
     );
 }

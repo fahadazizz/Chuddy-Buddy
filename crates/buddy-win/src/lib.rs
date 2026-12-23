@@ -2,6 +2,7 @@
 //! place and each block states why it is sound.
 
 pub mod capture;
+mod com;
 pub mod display;
 pub mod hotkey;
 pub mod ocr;
@@ -11,7 +12,7 @@ pub mod worker;
 pub use capture::{CaptureError, Capturer, Frame};
 pub use display::{Handle, Monitor, WindowInfo, foreground_window, monitors, window_info};
 pub use hotkey::{HotkeyError, HotkeyThread, StopPress};
-pub use ocr::{OcrError, OcrLine, OcrWord, Reader};
+pub use ocr::{Filter, OcrError, OcrLine, OcrWord, Prep, Reader};
 pub use uia::{Actions, Automation, UiNode, UiTree, UiaError};
 pub use worker::WorkerError;
 
