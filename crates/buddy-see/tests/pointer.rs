@@ -1563,3 +1563,203 @@ async fn settings_pointer() {
         rules.broken
     );
 }
+
+// ------------------------------------------------------------ by hand
+
+/// The person really takes over (their mouse and keyboard, through Windows'
+/// input hooks, not a simulated signal): Buddy lets go mid-gesture, holds
+/// nothing, cancels a drag, and reports it. A hands-off round first shows the
+/// same gesture completes when nobody touches anything.
+///
+/// cargo test --release -p buddy-see --test pointer person_takes_over_by_hand -- --ignored --nocapture
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the person's mouse and keyboard"]
+async fn person_takes_over_by_hand() {
+    assert!(buddy_win::ensure_per_monitor_v2());
+    buddy_win::presence::start().unwrap();
+    eprintln!(
+        "\n  Brave opens a test page. Act only when you HEAR A BEEP:\n  \
+         1. hands off: Buddy holds a button 2 s by itself (no beep).\n  \
+         2. beep: MOVE THE MOUSE.\n  \
+         3. beep: MOVE THE MOUSE.\n  \
+         4. beep: PRESS SHIFT once (mouse untouched).\n  \
+         Between rounds keep still; a round you start too early is tried again.\n"
+    );
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let work = std::env::temp_dir().join(format!("buddy-takeover-{}", std::process::id()));
+    let (mut child, w) = brave_lab(&work).await;
+    let eyes = Eyes::new();
+    let r = window_rect(w.hwnd);
+    let home = Point {
+        x: r.right - 80,
+        y: r.bottom - 60,
+    };
+    let mut lab = Lab {
+        eyes: &eyes,
+        t: Tally::new("takeover-by-hand"),
+        rules: Rules {
+            broken: Vec::new(),
+            checked: 0,
+            since: 0,
+        },
+        home,
+    };
+    let mut slowest = Duration::ZERO;
+    let mut alone_ok = false;
+    let mut not_done: Vec<&str> = Vec::new();
+
+    for (round, label, hold_ms, drag) in [
+        (1, "hands off: hold 2 s", 2000, false),
+        (2, "you move the mouse during a hold", 8000, false),
+        (3, "you move the mouse during a drag", 8000, true),
+        (4, "you press Shift during a hold", 8000, false),
+    ] {
+        let keys_only = round == 4;
+        let by_hand = round > 1;
+        let mut done = false;
+        for attempt in 1..=3 {
+            // Start only once the person has been still for 1 s.
+            while buddy_win::presence::idle() < Duration::from_secs(1) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            eprintln!("  round {round}: {label} (starts in 3 s)");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            put_cursor(home);
+            let obs = lab.look().await;
+            let before = state(&obs);
+            let g = if drag {
+                Gesture::Drag {
+                    from: Target::Element(id(&obs, "Drag source")),
+                    // Named "Dropped N" once something was dropped on it.
+                    to: Target::Element(
+                        obs.elements
+                            .iter()
+                            .find(|e| e.name.starts_with("Dropped") || e.name == "Drop zone")
+                            .expect("the drop zone")
+                            .id,
+                    ),
+                    button: Button::Left,
+                    keys: NONE,
+                    dwell_ms: hold_ms,
+                }
+            } else {
+                Gesture::Hold {
+                    at: Target::Element(id(&obs, "Hold pad")),
+                    button: Button::Left,
+                    ms: hold_ms,
+                }
+            };
+            // When the person's first real input arrives, from the hook's counts.
+            let (m0, b0, k0) = buddy_win::presence::counts();
+            let watching = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let first = std::thread::spawn({
+                let watching = watching.clone();
+                move || {
+                    while watching.load(std::sync::atomic::Ordering::Relaxed) {
+                        if buddy_win::presence::counts() != (m0, b0, k0) {
+                            return Some(Instant::now());
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    None
+                }
+            });
+            if by_hand {
+                // The cue to act: a beep once Buddy holds the button.
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(600));
+                    // SAFETY: plays a tone; no other effect.
+                    let _ = unsafe { windows::Win32::System::Diagnostics::Debug::Beep(880, 350) };
+                });
+            }
+            lab.rules.start();
+            let t0 = Instant::now();
+            let rep = eyes.pointer(&obs, g, None).await;
+            let returned = Instant::now();
+            let took = t0.elapsed();
+            // The person's own key or button may still be down right after
+            // Buddy lets go: wait for them to lift it. A key Buddy left down
+            // never comes up, so this still catches a stuck one.
+            let lift = Instant::now();
+            while !held().is_empty() && lift.elapsed() < Duration::from_secs(3) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let still_held = held();
+            watching.store(false, std::sync::atomic::Ordering::Relaxed);
+            let first = first.join().unwrap();
+            let (m1, b1, k1) = buddy_win::presence::counts();
+            let after = lab.state().await;
+            let yielded = matches!(rep.outcome, buddy_see::hands::Outcome::Interrupted { .. });
+            if matches!(rep.outcome, buddy_see::hands::Outcome::Refused { .. }) && by_hand {
+                eprintln!("    you were still moving when it began; again ({attempt}/3)");
+                continue;
+            }
+            if !by_hand && first.is_some() {
+                eprintln!("    you moved during the hands-off round; again ({attempt}/3)");
+                continue;
+            }
+            if keys_only && (k1 == k0 || m1 != m0 || b1 != b0) {
+                eprintln!(
+                    "    this round needs a key and no mouse (saw {} moves, {} buttons, {} keys); again ({attempt}/3)",
+                    m1 - m0,
+                    b1 - b0,
+                    k1 - k0
+                );
+                continue;
+            }
+            if by_hand && first.is_none() {
+                eprintln!("    nothing from you arrived during the gesture; again ({attempt}/3)");
+                continue;
+            }
+            if !by_hand {
+                let held_for = num(&after, "hold");
+                alone_ok = first.is_none() && (1900..2600).contains(&held_for);
+                lab.t.did(label, &rep, alone_ok);
+                eprintln!("    held {held_for} ms, {:?}", rep.outcome);
+            } else {
+                let reaction = first.map(|f| returned.saturating_duration_since(f));
+                slowest = slowest.max(reaction.unwrap_or_default());
+                let stopped = still_held.is_empty()
+                    && took < Duration::from_millis(u64::from(hold_ms) - 1000)
+                    && (!drag || num(&after, "drop") == num(&before, "drop"));
+                eprintln!(
+                    "    Buddy let go {reaction:?} after your first input; gesture lasted {took:?} of {hold_ms} ms; held now {still_held:?}"
+                );
+                if !yielded {
+                    eprintln!("    ! not reported as yours: {:?}", rep.outcome);
+                }
+                lab.t
+                    .must_refuse(label, &rep, "you used the mouse", stopped && yielded);
+            }
+            lab.rules.check(label, home, by_hand);
+            done = true;
+            break;
+        }
+        if !done {
+            not_done.push(label);
+        }
+    }
+
+    let Lab { t, rules, .. } = lab;
+    let _ = child.kill();
+    let _ = child.wait();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let _ = std::fs::remove_dir_all(&work);
+    eprintln!("   slowest let-go after your input: {slowest:?}");
+    t.finish();
+    eprintln!(
+        "   lease rules: {} gestures checked, {} broken",
+        rules.checked,
+        rules.broken.len()
+    );
+    for b in &rules.broken {
+        eprintln!("   ! {b}");
+    }
+    assert!(rules.broken.is_empty(), "lease rules broken");
+    assert!(alone_ok, "untouched, the 2 s hold must complete");
+    assert!(not_done.is_empty(), "rounds never done: {not_done:?}");
+    assert!(
+        slowest < Duration::from_millis(500),
+        "Buddy took {slowest:?} to let go"
+    );
+}
