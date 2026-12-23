@@ -1,0 +1,263 @@
+//! Screen capture through Windows.Graphics.Capture, one frame on demand.
+//!
+//! Each capture starts a fresh session, so the frame always shows the screen as
+//! it is *after* the request (never a stale frame from before an action). The
+//! mouse pointer is left out. The Direct3D device lives on the capture worker
+//! thread and is reused between captures.
+
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use buddy_core::{Point, Rect};
+use windows::Foundation::TypedEventHandler;
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::core::{Interface, factory};
+
+use crate::display::Monitor;
+use crate::worker::{Worker, WorkerError};
+
+/// A captured image: BGRA, 4 bytes per pixel, rows packed (stride = width * 4).
+#[derive(Clone)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+    /// Where pixel (0, 0) is on the virtual desktop.
+    pub origin: Point,
+    pub captured_at: Instant,
+}
+
+impl std::fmt::Debug for Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Frame")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Frame {
+    /// The screen area this frame shows.
+    pub fn screen_rect(&self) -> Rect {
+        Rect::new(
+            self.origin.x,
+            self.origin.y,
+            self.width as i32,
+            self.height as i32,
+        )
+    }
+
+    /// BGRA of the pixel at a virtual-desktop position, if it is in the frame.
+    pub fn pixel_at(&self, p: Point) -> Option<[u8; 4]> {
+        if !self.screen_rect().contains(p) {
+            return None;
+        }
+        let (x, y) = (
+            (p.x - self.origin.x) as usize,
+            (p.y - self.origin.y) as usize,
+        );
+        let i = (y * self.width as usize + x) * 4;
+        self.bgra.get(i..i + 4).map(|s| [s[0], s[1], s[2], s[3]])
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CaptureError {
+    #[error(transparent)]
+    Worker(#[from] WorkerError),
+    #[error("screen capture failed: {0}")]
+    Os(#[from] windows::core::Error),
+    #[error("no frame arrived within {0:?}")]
+    NoFrame(Duration),
+    #[error("the frame is {got:?} but the monitor is {want:?}; the display changed")]
+    SizeMismatch { got: (u32, u32), want: (i32, i32) },
+}
+
+struct Device {
+    d3d: ID3D11Device,
+    context: ID3D11DeviceContext,
+    winrt: IDirect3DDevice,
+}
+
+fn create_device() -> Result<Device, String> {
+    if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
+        return Err("Windows.Graphics.Capture is not supported on this system".into());
+    }
+    let mut last = String::new();
+    for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+        let (mut d3d, mut context) = (None, None);
+        // SAFETY: out-pointers are valid; no adapter or software module given.
+        let made = unsafe {
+            D3D11CreateDevice(
+                None,
+                driver,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d),
+                None,
+                Some(&mut context),
+            )
+        };
+        match (made, d3d, context) {
+            (Ok(()), Some(d3d), Some(context)) => {
+                let winrt = (|| -> windows::core::Result<IDirect3DDevice> {
+                    let dxgi: IDXGIDevice = d3d.cast()?;
+                    // SAFETY: wraps a valid DXGI device for WinRT use.
+                    unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()
+                })()
+                .map_err(|e| e.to_string())?;
+                return Ok(Device {
+                    d3d,
+                    context,
+                    winrt,
+                });
+            }
+            (Err(e), ..) => last = e.to_string(),
+            _ => last = "no device returned".into(),
+        }
+    }
+    Err(format!("can't create a Direct3D device: {last}"))
+}
+
+fn grab(dev: &Device, monitor: &Monitor, wait: Duration) -> Result<Frame, CaptureError> {
+    let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    // SAFETY: the handle came from EnumDisplayMonitors; Windows rejects a stale one.
+    let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor.handle.hmonitor())? };
+    let size = item.Size()?;
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+        &dev.winrt,
+        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+        1,
+        size,
+    )?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
+        let _ = tx.try_send(());
+        Ok(())
+    }))?;
+    let session = pool.CreateCaptureSession(&item)?;
+    let _ = session.SetIsCursorCaptureEnabled(false);
+    // Not available on older Windows 10; the yellow border then shows briefly.
+    let _ = session.SetIsBorderRequired(false);
+    session.StartCapture()?;
+
+    let result = (|| {
+        rx.recv_timeout(wait)
+            .map_err(|_| CaptureError::NoFrame(wait))?;
+        let frame = pool.TryGetNextFrame()?;
+        let captured_at = Instant::now();
+        let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+        // SAFETY: the surface is a D3D11 texture created on our device.
+        let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
+        let out = read_texture(dev, &texture);
+        let _ = frame.Close();
+        let (width, height, bgra) = out?;
+        if (width as i32, height as i32) != (monitor.rect.w, monitor.rect.h) {
+            return Err(CaptureError::SizeMismatch {
+                got: (width, height),
+                want: (monitor.rect.w, monitor.rect.h),
+            });
+        }
+        Ok(Frame {
+            width,
+            height,
+            bgra,
+            origin: Point {
+                x: monitor.rect.x,
+                y: monitor.rect.y,
+            },
+            captured_at,
+        })
+    })();
+    let _ = session.Close();
+    let _ = pool.Close();
+    result
+}
+
+fn read_texture(
+    dev: &Device,
+    texture: &ID3D11Texture2D,
+) -> Result<(u32, u32, Vec<u8>), CaptureError> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: `desc` is a valid out-pointer.
+    unsafe { texture.GetDesc(&mut desc) };
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+    desc.MiscFlags = 0;
+    let mut staging = None;
+    // SAFETY: a CPU-readable copy with the same size and format; all pointers valid.
+    unsafe { dev.d3d.CreateTexture2D(&desc, None, Some(&mut staging))? };
+    let staging = staging.ok_or(CaptureError::NoFrame(Duration::ZERO))?;
+    let (w, h) = (desc.Width as usize, desc.Height as usize);
+    let mut bgra = vec![0u8; w * h * 4];
+    // SAFETY: copy then map the staging texture; reads stay inside RowPitch * Height,
+    // and the texture is unmapped before it is dropped.
+    unsafe {
+        dev.context.CopyResource(&staging, texture);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        dev.context
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        let src = mapped.pData as *const u8;
+        let pitch = mapped.RowPitch as usize;
+        for row in 0..h {
+            std::ptr::copy_nonoverlapping(
+                src.add(row * pitch),
+                bgra.as_mut_ptr().add(row * w * 4),
+                w * 4,
+            );
+        }
+        dev.context.Unmap(&staging, 0);
+    }
+    Ok((w as u32, h as u32, bgra))
+}
+
+/// Captures monitors on its own thread. Cheap to clone the result, not the capturer.
+#[derive(Debug)]
+pub struct Capturer {
+    worker: Worker<Device>,
+}
+
+impl Default for Capturer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Capturer {
+    pub fn new() -> Self {
+        Self {
+            worker: Worker::new("capture", create_device),
+        }
+    }
+
+    /// One fresh frame of `monitor`.
+    pub async fn monitor(&self, monitor: &Monitor) -> Result<Frame, CaptureError> {
+        const FRAME_WAIT: Duration = Duration::from_millis(1500);
+        let m = monitor.clone();
+        self.worker
+            .run(FRAME_WAIT + Duration::from_millis(1000), move |dev| {
+                grab(dev, &m, FRAME_WAIT)
+            })
+            .await?
+    }
+}

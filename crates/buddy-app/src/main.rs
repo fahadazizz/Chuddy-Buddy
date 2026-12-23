@@ -1,8 +1,9 @@
-//! `buddy`: the Buddy desktop assistant. M0 is the skeleton: settings, logging,
-//! a Per-Monitor-V2 DPI check and the stop hotkey that cancels all work.
+//! `buddy`: the Buddy desktop assistant. M0: settings, logging, the DPI check
+//! and the stop hotkey. M1: `buddy see`, what Buddy sees on screen.
 #![forbid(unsafe_code)]
 
 mod logging;
+mod see;
 mod watch;
 
 use std::path::{Path, PathBuf};
@@ -50,6 +51,19 @@ enum Command {
     },
     /// Check buddy.toml and exit.
     CheckConfig,
+    /// Look at the screen once and save what Buddy sees: the screenshot, the
+    /// numbered controls and the text it would give a model.
+    See {
+        /// Folder for screen.png, marks.png, observation.json and elements.txt.
+        #[arg(long, value_name = "DIR", default_value = "buddy-see")]
+        out: PathBuf,
+        /// Seconds to wait first, so you can switch to the window to check.
+        #[arg(long, default_value_t = 3.0)]
+        delay: f32,
+        /// Skip text recognition.
+        #[arg(long)]
+        no_ocr: bool,
+    },
 }
 
 /// Distinct exit codes so scripts can tell failures apart.
@@ -91,6 +105,13 @@ fn main() -> ExitCode {
             }
             Err(e) => fail(exit::BAD_CONFIG, &e),
         },
+        Command::See { out, delay, no_ocr } => {
+            let delay = std::time::Duration::from_secs_f32(delay.clamp(0.0, 60.0));
+            match see::see(&out, delay, !no_ocr) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(exit::OTHER, &format!("{e:#}")),
+            }
+        }
         Command::Run { simulate_load } => {
             let log_dir = match cli
                 .log_dir

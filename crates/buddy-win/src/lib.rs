@@ -1,15 +1,25 @@
 //! Every Win32 call Buddy makes lives in this crate, so `unsafe` stays in one
 //! place and each block states why it is sound.
 
+pub mod capture;
+pub mod display;
 pub mod hotkey;
+pub mod ocr;
+pub mod uia;
+pub mod worker;
 
+pub use capture::{CaptureError, Capturer, Frame};
+pub use display::{Handle, Monitor, WindowInfo, foreground_window, monitors, window_info};
 pub use hotkey::{HotkeyError, HotkeyThread, StopPress};
+pub use ocr::{OcrError, OcrLine, OcrWord, Reader};
+pub use uia::{Actions, Automation, UiNode, UiTree, UiaError};
+pub use worker::WorkerError;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-    GetThreadDpiAwarenessContext,
+    GetThreadDpiAwarenessContext, SetProcessDpiAwarenessContext,
 };
 use windows::core::w;
 
@@ -25,6 +35,18 @@ pub fn per_monitor_v2() -> bool {
         )
         .as_bool()
     }
+}
+
+/// Makes the process Per-Monitor-V2 aware if nothing has set its awareness yet.
+/// For test binaries and tools without Buddy's manifest; `buddy.exe` gets it
+/// from the manifest. Returns whether Per-Monitor-V2 is now active.
+pub fn ensure_per_monitor_v2() -> bool {
+    if !per_monitor_v2() {
+        // SAFETY: process-wide setting; fails harmlessly if already set.
+        let _ =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    }
+    per_monitor_v2()
 }
 
 /// Held for the life of the process so that only one Buddy runs per session.

@@ -1,0 +1,340 @@
+//! UI Automation: the controls of a window, read in one cached round trip.
+//!
+//! `BuildUpdatedCache` with a subtree scope fetches every property for the whole
+//! control view at once, instead of thousands of cross-process calls. Transaction
+//! timeouts make a frozen app fail fast; the worker watchdog covers the rest.
+
+use std::time::{Duration, Instant};
+
+use buddy_core::{Rect, Role};
+use serde::Serialize;
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::*;
+use windows::core::Interface;
+
+use crate::display::Handle;
+use crate::worker::{Worker, WorkerError};
+
+/// Actions a control supports through UI Automation patterns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct Actions {
+    pub invoke: bool,
+    pub toggle: bool,
+    pub select: bool,
+    pub expand: bool,
+    pub value: bool,
+    pub scroll: bool,
+}
+
+impl Actions {
+    pub const fn any(self) -> bool {
+        self.invoke || self.toggle || self.select || self.expand || self.value
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UiNode {
+    pub role: Role,
+    pub name: String,
+    pub automation_id: String,
+    pub class: String,
+    pub framework: String,
+    /// Physical pixels on the virtual desktop.
+    pub rect: Rect,
+    pub enabled: bool,
+    pub offscreen: bool,
+    pub password: bool,
+    pub focusable: bool,
+    pub focused: bool,
+    pub actions: Actions,
+    /// Current text of an editable control. Never read for password fields.
+    pub value: Option<String>,
+    /// Checked state of a toggle (None if indeterminate or not a toggle).
+    pub checked: Option<bool>,
+    pub parent: Option<u32>,
+    pub depth: u16,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UiTree {
+    /// Pre-order: a parent always comes before its children.
+    pub nodes: Vec<UiNode>,
+    /// The walk stopped at the node limit.
+    pub truncated: bool,
+    #[serde(skip)]
+    pub elapsed: Duration,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum UiaError {
+    #[error(transparent)]
+    Worker(#[from] WorkerError),
+    #[error("UI Automation can't read this window: {0}")]
+    Os(#[from] windows::core::Error),
+}
+
+/// Longest text value kept per control; enough to see what's typed in a field.
+const MAX_VALUE_CHARS: usize = 200;
+const MAX_NAME_CHARS: usize = 160;
+
+struct Uia {
+    automation: IUIAutomation,
+    cache: IUIAutomationCacheRequest,
+}
+
+const PROPERTIES: [UIA_PROPERTY_ID; 17] = [
+    UIA_NamePropertyId,
+    UIA_ControlTypePropertyId,
+    UIA_BoundingRectanglePropertyId,
+    UIA_IsEnabledPropertyId,
+    UIA_IsOffscreenPropertyId,
+    UIA_IsPasswordPropertyId,
+    UIA_IsKeyboardFocusablePropertyId,
+    UIA_HasKeyboardFocusPropertyId,
+    UIA_AutomationIdPropertyId,
+    UIA_ClassNamePropertyId,
+    UIA_FrameworkIdPropertyId,
+    UIA_IsInvokePatternAvailablePropertyId,
+    UIA_IsTogglePatternAvailablePropertyId,
+    UIA_IsSelectionItemPatternAvailablePropertyId,
+    UIA_IsExpandCollapsePatternAvailablePropertyId,
+    UIA_IsValuePatternAvailablePropertyId,
+    UIA_IsScrollPatternAvailablePropertyId,
+];
+
+fn init() -> Result<Uia, String> {
+    let made = (|| -> windows::core::Result<Uia> {
+        // SAFETY: this worker thread joins the multithreaded apartment once,
+        // before any COM call, and stays in it for its whole life.
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+        // SAFETY: standard in-process COM activation of the UIA client.
+        let automation: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)? };
+        if let Ok(a2) = automation.cast::<IUIAutomation2>() {
+            // SAFETY: plain setters on a live object. Milliseconds.
+            unsafe {
+                let _ = a2.SetConnectionTimeout(1500);
+                let _ = a2.SetTransactionTimeout(2500);
+            }
+        }
+        // SAFETY: builds a cache request on a live UIA object.
+        let cache = unsafe {
+            let cache = automation.CreateCacheRequest()?;
+            for p in PROPERTIES {
+                cache.AddProperty(p)?;
+            }
+            cache.AddProperty(UIA_ValueValuePropertyId)?;
+            cache.AddProperty(UIA_ToggleToggleStatePropertyId)?;
+            cache.SetTreeScope(TreeScope_Subtree)?;
+            cache.SetTreeFilter(&automation.ControlViewCondition()?)?;
+            // Cached data only: no live references back into the app.
+            cache.SetAutomationElementMode(AutomationElementMode_None)?;
+            cache
+        };
+        Ok(Uia { automation, cache })
+    })();
+    made.map_err(|e| format!("UI Automation is unavailable: {e}"))
+}
+
+fn role(id: UIA_CONTROLTYPE_ID) -> Role {
+    match id.0 {
+        50000 => Role::Button,
+        50001 => Role::Calendar,
+        50002 => Role::CheckBox,
+        50003 => Role::ComboBox,
+        50004 => Role::Edit,
+        50005 => Role::Hyperlink,
+        50006 => Role::Image,
+        50007 => Role::ListItem,
+        50008 => Role::List,
+        50009 => Role::Menu,
+        50010 => Role::MenuBar,
+        50011 => Role::MenuItem,
+        50012 => Role::ProgressBar,
+        50013 => Role::RadioButton,
+        50014 => Role::ScrollBar,
+        50015 => Role::Slider,
+        50016 => Role::Spinner,
+        50017 => Role::StatusBar,
+        50018 => Role::Tab,
+        50019 => Role::TabItem,
+        50020 => Role::Text,
+        50021 => Role::ToolBar,
+        50022 => Role::ToolTip,
+        50023 => Role::Tree,
+        50024 => Role::TreeItem,
+        50025 => Role::Custom,
+        50026 => Role::Group,
+        50027 => Role::Thumb,
+        50028 => Role::DataGrid,
+        50029 => Role::DataItem,
+        50030 => Role::Document,
+        50031 => Role::SplitButton,
+        50032 => Role::Window,
+        50033 => Role::Pane,
+        50034 => Role::Header,
+        50035 => Role::HeaderItem,
+        50036 => Role::Table,
+        50037 => Role::TitleBar,
+        50038 => Role::Separator,
+        50039 => Role::SemanticZoom,
+        50040 => Role::AppBar,
+        _ => Role::Unknown,
+    }
+}
+
+fn text(b: &windows::core::BSTR) -> String {
+    String::from_utf16_lossy(b)
+}
+
+fn clip(s: String, max: usize) -> String {
+    let s = s.trim();
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_owned(),
+    }
+}
+
+/// Reads the cached properties of one element. Missing properties take
+/// harmless defaults; a control is never dropped for one unreadable value.
+fn node(e: &IUIAutomationElement, parent: Option<u32>, depth: u16) -> UiNode {
+    let flag = |p: UIA_PROPERTY_ID| -> bool {
+        // SAFETY: reads a property that is in the cache request.
+        unsafe { e.GetCachedPropertyValue(p) }
+            .ok()
+            .and_then(|v| bool::try_from(&v).ok())
+            .unwrap_or(false)
+    };
+    // SAFETY: cached getters only read data fetched by BuildUpdatedCache.
+    unsafe {
+        let password = e.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true);
+        let actions = Actions {
+            invoke: flag(UIA_IsInvokePatternAvailablePropertyId),
+            toggle: flag(UIA_IsTogglePatternAvailablePropertyId),
+            select: flag(UIA_IsSelectionItemPatternAvailablePropertyId),
+            expand: flag(UIA_IsExpandCollapsePatternAvailablePropertyId),
+            value: flag(UIA_IsValuePatternAvailablePropertyId),
+            scroll: flag(UIA_IsScrollPatternAvailablePropertyId),
+        };
+        let value = (actions.value && !password)
+            .then(|| e.GetCachedPropertyValue(UIA_ValueValuePropertyId).ok())
+            .flatten()
+            .and_then(|v: VARIANT| windows::core::BSTR::try_from(&v).ok())
+            .map(|b| clip(text(&b), MAX_VALUE_CHARS));
+        let checked = actions
+            .toggle
+            .then(|| {
+                e.GetCachedPropertyValue(UIA_ToggleToggleStatePropertyId)
+                    .ok()
+            })
+            .flatten()
+            .and_then(|v| i32::try_from(&v).ok())
+            .and_then(|s| match s {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            });
+        let r = e.CachedBoundingRectangle().unwrap_or_default();
+        UiNode {
+            role: e.CachedControlType().map(role).unwrap_or(Role::Unknown),
+            name: e
+                .CachedName()
+                .map(|b| clip(text(&b), MAX_NAME_CHARS))
+                .unwrap_or_default(),
+            automation_id: e.CachedAutomationId().map(|b| text(&b)).unwrap_or_default(),
+            class: e.CachedClassName().map(|b| text(&b)).unwrap_or_default(),
+            framework: e.CachedFrameworkId().map(|b| text(&b)).unwrap_or_default(),
+            rect: Rect::from_ltrb(r.left, r.top, r.right, r.bottom),
+            enabled: e.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(false),
+            offscreen: e.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(true),
+            password,
+            focusable: e
+                .CachedIsKeyboardFocusable()
+                .map(|b| b.as_bool())
+                .unwrap_or(false),
+            focused: e
+                .CachedHasKeyboardFocus()
+                .map(|b| b.as_bool())
+                .unwrap_or(false),
+            actions,
+            value,
+            checked,
+            parent,
+            depth,
+        }
+    }
+}
+
+fn snapshot(uia: &Uia, window: Handle, limit: usize) -> Result<UiTree, UiaError> {
+    let started = Instant::now();
+    // SAFETY: Windows validates the handle; the cache request is ours.
+    let root = unsafe {
+        uia.automation
+            .ElementFromHandle(window.hwnd())?
+            .BuildUpdatedCache(&uia.cache)?
+    };
+    let mut nodes = Vec::new();
+    let mut truncated = false;
+    // Iterative pre-order walk over the cached tree; no calls into the app.
+    let mut stack: Vec<(IUIAutomationElement, Option<u32>, u16)> = vec![(root, None, 0)];
+    while let Some((e, parent, depth)) = stack.pop() {
+        if nodes.len() >= limit {
+            truncated = true;
+            break;
+        }
+        let index = nodes.len() as u32;
+        nodes.push(node(&e, parent, depth));
+        // SAFETY: reads cached children; an element without children may return
+        // an error or an empty array, both meaning "none".
+        if let Ok(children) = unsafe { e.GetCachedChildren() } {
+            // SAFETY: reads the length of a live, cached element array.
+            let n = unsafe { children.Length() }.unwrap_or(0);
+            for i in (0..n).rev() {
+                // SAFETY: `i` is below the array's length.
+                if let Ok(child) = unsafe { children.GetElement(i) } {
+                    stack.push((child, Some(index), depth.saturating_add(1)));
+                }
+            }
+        }
+    }
+    Ok(UiTree {
+        nodes,
+        truncated,
+        elapsed: started.elapsed(),
+    })
+}
+
+/// Reads windows through UI Automation on its own thread.
+#[derive(Debug)]
+pub struct Automation {
+    worker: Worker<Uia>,
+}
+
+impl Default for Automation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Automation {
+    /// Enough for complex apps; browsers with huge pages are cut off and flagged.
+    pub const NODE_LIMIT: usize = 4000;
+
+    pub fn new() -> Self {
+        Self {
+            worker: Worker::new("uia", init),
+        }
+    }
+
+    /// All controls in `window`'s control view, at most `NODE_LIMIT`.
+    pub async fn snapshot(&self, window: Handle) -> Result<UiTree, UiaError> {
+        self.worker
+            .run(Duration::from_secs(4), move |uia| {
+                snapshot(uia, window, Self::NODE_LIMIT)
+            })
+            .await?
+    }
+}
