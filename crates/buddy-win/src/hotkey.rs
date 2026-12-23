@@ -171,7 +171,13 @@ fn run<F: Fn(StopPress)>(
                 // SAFETY: GetTickCount has no preconditions.
                 let now = unsafe { GetTickCount() };
                 let queued = Duration::from_millis(u64::from(now.wrapping_sub(msg.time)));
-                on_stop(StopPress { received, queued });
+                // A bug in the handler must not take the kill switch down with it.
+                let press = StopPress { received, queued };
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_stop(press)))
+                    .is_err()
+                {
+                    tracing::error!("the stop handler panicked; the hotkey stays active");
+                }
             }
             WM_REBIND => {
                 while let Ok((next, reply)) = rebind.try_recv() {
@@ -196,4 +202,7 @@ fn run<F: Fn(StopPress)>(
         }
     }
     unregister();
+    if msg.message != WM_QUIT {
+        tracing::error!("the hotkey thread's message loop failed; stop is no longer available");
+    }
 }

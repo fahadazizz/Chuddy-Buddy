@@ -214,6 +214,13 @@ fn run(config_path: &Path, log_dir: &Path, simulate_load: bool) -> ExitCode {
         if simulate_load {
             tokio::spawn(dummy_task(supervisor.clone()));
         }
+        // Our own settings folder. With it in place, a buddy.toml created
+        // later (e.g. by `buddy init-config`) is picked up without a restart.
+        if let Some(dir) = config_path.parent()
+            && let Err(e) = std::fs::create_dir_all(dir)
+        {
+            tracing::warn!("can't create {}: {e}", dir.display());
+        }
         let _watcher = match watch::watch(config_path) {
             Ok((watcher, mut changes)) => {
                 let path = config_path.to_owned();
@@ -237,7 +244,8 @@ fn run(config_path: &Path, log_dir: &Path, simulate_load: bool) -> ExitCode {
             }
         };
         tracing::info!("ready. Press Ctrl+C in this window to quit");
-        let _ = tokio::signal::ctrl_c().await;
+        let why = shutdown_signal().await;
+        tracing::info!("{why}; stopping");
         supervisor.stop(StopReason::Shutdown);
         tracing::info!("Buddy stopped");
     });
@@ -248,6 +256,30 @@ fn run(config_path: &Path, log_dir: &Path, simulate_load: bool) -> ExitCode {
     // Dropping the runtime ends the watcher task, which releases the hotkey.
     runtime.shutdown_timeout(std::time::Duration::from_secs(2));
     ExitCode::SUCCESS
+}
+
+/// Resolves when Buddy should exit: Ctrl+C or Ctrl+Break in the console, the
+/// console window closing, the user signing out, or Windows shutting down.
+/// Windows allows only a few seconds after the last three, so stop is immediate.
+async fn shutdown_signal() -> &'static str {
+    use tokio::signal::windows;
+    let (Ok(mut brk), Ok(mut close), Ok(mut logoff), Ok(mut shutdown)) = (
+        windows::ctrl_break(),
+        windows::ctrl_close(),
+        windows::ctrl_logoff(),
+        windows::ctrl_shutdown(),
+    ) else {
+        tracing::warn!("only Ctrl+C will stop Buddy cleanly");
+        let _ = tokio::signal::ctrl_c().await;
+        return "Ctrl+C";
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => "Ctrl+C",
+        _ = brk.recv() => "Ctrl+Break",
+        _ = close.recv() => "console closed",
+        _ = logoff.recv() => "signing out",
+        _ = shutdown.recv() => "Windows is shutting down",
+    }
 }
 
 /// Applies what changed and returns the settings actually in force: a shortcut

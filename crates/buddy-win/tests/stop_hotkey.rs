@@ -99,3 +99,24 @@ fn a_taken_chord_is_reported_and_rebind_keeps_the_old_one() {
     drop(first);
     drop(HotkeyThread::spawn(chord("Ctrl+Alt+Shift+F23"), |_| {}).unwrap());
 }
+
+#[test]
+fn a_panicking_handler_does_not_disable_the_hotkey() {
+    use std::sync::atomic::AtomicUsize;
+    let presses = Arc::new(AtomicUsize::new(0));
+    let p = presses.clone();
+    let hotkey = HotkeyThread::spawn(chord("Ctrl+Alt+Shift+F18"), move |_| {
+        if p.fetch_add(1, Ordering::SeqCst) == 0 {
+            panic!("first press fails");
+        }
+    })
+    .unwrap();
+    for _ in 0..3 {
+        hotkey.simulate_press().unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while presses.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(presses.load(Ordering::SeqCst), 3);
+}
