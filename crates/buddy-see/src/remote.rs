@@ -62,6 +62,10 @@ pub enum Request {
         max: u32,
     },
     ReleasePointer,
+    /// Bring this window to the front (only the approved app's).
+    Front {
+        window: buddy_win::Handle,
+    },
     /// The task is over: the copy puts the pointer back and exits.
     Done,
 }
@@ -203,6 +207,19 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         };
         let response = match req {
             Request::Done => break "the task is done",
+            Request::Front { window } => {
+                let w = buddy_win::window_info(window);
+                if limits.only.is_some_and(|p| p != w.pid) {
+                    Response::Error {
+                        message: format!("{:?} is not the app you approved", w.title),
+                    }
+                } else {
+                    match eyes.bring_to_front(window).await {
+                        Ok(()) => Response::Ok,
+                        Err(message) => Response::Error { message },
+                    }
+                }
+            }
             Request::ReleasePointer => {
                 eyes.release_pointer().await;
                 Response::Ok
@@ -585,6 +602,15 @@ impl Remote {
             max,
         })
         .await
+    }
+
+    /// Brings `window` (in the approved app) to the front.
+    pub async fn front(&mut self, window: buddy_win::Handle) -> Result<(), RemoteError> {
+        match self.ask(&Request::Front { window }).await? {
+            Response::Ok => Ok(()),
+            Response::Error { message } => Err(RemoteError::Pipe(message)),
+            _ => Err(RemoteError::Pipe("unexpected answer".into())),
+        }
     }
 
     pub async fn release_pointer(&mut self) -> Result<(), RemoteError> {

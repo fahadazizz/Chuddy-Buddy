@@ -57,6 +57,21 @@ async fn an_elevated_window_is_reported_up_front() {
         let _ = unsafe { SetForegroundWindow(h) };
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    // Windows may keep a background test from bringing it forward: then the
+    // person does. Nothing is sent anywhere until Task Manager is in front.
+    // SAFETY: plain query.
+    if unsafe { GetForegroundWindow() } != h {
+        eprintln!(">>> Click on Task Manager now (30 s).");
+        let t = Instant::now();
+        // SAFETY: plain query.
+        while unsafe { GetForegroundWindow() } != h {
+            assert!(
+                t.elapsed() < Duration::from_secs(30),
+                "Task Manager never came to the front; nothing was sent"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
     tokio::time::sleep(Duration::from_millis(1500)).await; // let it draw
 
     let eyes = Eyes::new();
@@ -72,6 +87,13 @@ async fn an_elevated_window_is_reported_up_front() {
         last = Some(obs);
     }
     let obs = last.unwrap();
+    // Before any action: the look must be at Task Manager, or the actions
+    // below would go to whatever window is in front.
+    assert_eq!(
+        obs.window.as_ref().map(|w| w.handle.0),
+        Some(hwnd),
+        "the look is not at Task Manager; stopped before acting"
+    );
     eprintln!(
         "looked at {:?} (elevated {:?}); slowest look {slowest:?}; {} controls, {} OCR lines; warnings {:?}",
         obs.window.as_ref().map(|w| &w.title),

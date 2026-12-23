@@ -144,7 +144,6 @@ pub fn admin_check(close: bool) -> ExitCode {
     use std::io::Write;
     use std::time::Duration;
 
-    use buddy_see::hands::Outcome;
     use buddy_see::remote::{Launch, Remote};
 
     let rt = match runtime() {
@@ -155,31 +154,30 @@ pub fn admin_check(close: bool) -> ExitCode {
         }
     };
     rt.block_on(async {
-        println!("Switch to the administrator window within 5 seconds...");
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        let eyes = Eyes::new();
-        let look = match eyes.look(buddy_see::Options::default()).await {
-            Ok(o) => o,
-            Err(e) => {
-                eprintln!("buddy: {e}");
-                return ExitCode::FAILURE;
+        // Buddy finds the administrator window itself; the person only answers.
+        let admin: Vec<_> = buddy_win::app_windows()
+            .into_iter()
+            .filter(|w| w.elevated == Some(true) && !w.cloaked && !w.minimized)
+            .collect();
+        let window = match admin.as_slice() {
+            [w] => w.clone(),
+            [] => {
+                println!(
+                    "No administrator window is open. Open Task Manager (Ctrl+Shift+Esc) and run this again."
+                );
+                return ExitCode::SUCCESS;
+            }
+            many => {
+                let names: Vec<_> = many.iter().map(|w| w.title.as_str()).collect();
+                println!(
+                    "{} administrator windows are open ({names:?}); leave only the one to test open and run this again.",
+                    many.len()
+                );
+                return ExitCode::SUCCESS;
             }
         };
-        let Some(window) = look.window.clone() else {
-            eprintln!("buddy: no window in front");
-            return ExitCode::FAILURE;
-        };
-        let r = eyes.press_keys(&look, None, "Shift", None).await;
-        let Outcome::NeedsAdmin { .. } = r.outcome else {
-            println!(
-                "{:?} does not need administrator: Buddy works in it as it is ({:?}).",
-                window.title, r.outcome
-            );
-            return ExitCode::SUCCESS;
-        };
         println!(
-            "Buddy as itself sees {} controls in {:?}: it runs as administrator.",
-            look.elements.len(),
+            "Found {:?}: it runs as administrator, so Buddy as itself can't read or act in it.",
             window.title
         );
         print!("Let Buddy work in it as administrator for this check? [y/N] ");
@@ -212,12 +210,10 @@ pub fn admin_check(close: bool) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        println!(
-            "Approved. Switch back to {:?} within 5 seconds...",
-            window.title
-        );
-        tokio::time::sleep(Duration::from_secs(5)).await;
         let result = async {
+            // The copy brings the approved window forward itself.
+            remote.front(window.handle).await?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
             let o = remote.look(false).await?;
             if o.window.as_ref().map(|w| w.handle) != Some(window.handle) {
                 println!(

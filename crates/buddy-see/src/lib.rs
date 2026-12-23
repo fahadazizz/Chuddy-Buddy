@@ -195,6 +195,14 @@ impl Eyes {
         }
     }
 
+    /// Brings `window` to the front the way Buddy does (UI Automation).
+    pub async fn bring_to_front(&self, window: buddy_win::Handle) -> Result<(), String> {
+        self.automation
+            .bring_to_front(window)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     /// Whether Buddy keeps out of this window.
     pub fn is_private(&self, w: &buddy_win::WindowInfo) -> bool {
         self.privacy.is_private(w)
