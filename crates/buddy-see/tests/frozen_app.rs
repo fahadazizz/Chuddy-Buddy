@@ -27,6 +27,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, w};
 
+/// Both tests need the window in front: they take the screen in turn.
+static SCREEN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// How long the app stays frozen each time.
 const FREEZE: Duration = Duration::from_secs(8);
 const WM_FREEZE: u32 = WM_APP + 1;
@@ -145,7 +148,9 @@ async fn to_front_hwnd(hwnd: isize) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "takes the screen for about 20 s"]
 async fn a_frozen_app_never_freezes_buddy() {
+    let _screen = SCREEN.lock().await;
     assert!(buddy_win::ensure_per_monitor_v2());
     let frozen = open("Buddy frozen app test", 60);
     let healthy = open("Buddy healthy app test", 600);
@@ -240,9 +245,11 @@ fn answers(hwnd: isize) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "takes the screen for about 15 s"]
 async fn a_hung_app_in_another_process_never_freezes_buddy() {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _screen = SCREEN.lock().await;
     assert!(buddy_win::ensure_per_monitor_v2());
     let dir = std::env::temp_dir().join(format!("buddy-hung-app-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

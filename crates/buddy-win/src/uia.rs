@@ -56,12 +56,18 @@ pub struct UiNode {
     pub read_only: bool,
     /// Checked state of a toggle (None if indeterminate or not a toggle).
     pub checked: Option<bool>,
+    /// Whether a selectable item (list row, tab, menu entry) is selected.
+    pub selected: Option<bool>,
+    /// Whether a drop-down, tree branch or menu is open.
+    pub expanded: Option<bool>,
     pub parent: Option<u32>,
     pub depth: u16,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UiTree {
+    /// Names this snapshot for actions on its nodes (see `Automation::act`).
+    pub id: u64,
     /// Pre-order: a parent always comes before its children.
     pub nodes: Vec<UiNode>,
     /// The walk stopped at the node limit.
@@ -94,19 +100,36 @@ impl From<windows::core::Error> for UiaError {
 }
 
 /// Longest text value kept per control; enough to see what's typed in a field.
-const MAX_VALUE_CHARS: usize = 200;
+pub(crate) const MAX_VALUE_CHARS: usize = 200;
 /// Static text nodes carry whole paragraphs in their name, so names are kept
 /// long; whoever shows them to a model shortens them there.
-const MAX_NAME_CHARS: usize = 1000;
+pub(crate) const MAX_NAME_CHARS: usize = 1000;
 
-struct Uia {
-    automation: IUIAutomation,
+pub(crate) struct Uia {
+    pub(crate) automation: IUIAutomation,
     cache: IUIAutomationCacheRequest,
+    /// One element's state, fresh, in one round trip (see act.rs).
+    pub(crate) state_cache: IUIAutomationCacheRequest,
+    /// The live elements of the last few snapshots, for actions on them.
+    pub(crate) held: std::collections::VecDeque<Held>,
+    next_id: u64,
     /// Last: leaves the apartment after the UIA objects are released.
     _com: Mta,
 }
 
-const PROPERTIES: [UIA_PROPERTY_ID; 17] = [
+/// A snapshot's live elements, kept so an action can reach the very element
+/// a look reported, and check it is still what the look saw.
+pub(crate) struct Held {
+    pub(crate) id: u64,
+    pub(crate) elements: Vec<IUIAutomationElement>,
+    pub(crate) seen: Vec<(Role, String)>,
+}
+
+/// Snapshots whose elements stay actionable: the current look and the one
+/// before it, with room for a look taken while an action is verified.
+const HELD_SNAPSHOTS: usize = 3;
+
+pub(crate) const PROPERTIES: [UIA_PROPERTY_ID; 17] = [
     UIA_NamePropertyId,
     UIA_ControlTypePropertyId,
     UIA_BoundingRectanglePropertyId,
@@ -148,6 +171,8 @@ fn init() -> Result<Uia, String> {
             cache.AddProperty(UIA_ValueValuePropertyId)?;
             cache.AddProperty(UIA_ValueIsReadOnlyPropertyId)?;
             cache.AddProperty(UIA_ToggleToggleStatePropertyId)?;
+            cache.AddProperty(UIA_SelectionItemIsSelectedPropertyId)?;
+            cache.AddProperty(UIA_ExpandCollapseExpandCollapseStatePropertyId)?;
             cache.SetTreeScope(TreeScope_Subtree)?;
             cache.SetTreeFilter(&automation.ControlViewCondition()?)?;
             // Live elements: the real focus can be matched to them, a drop-down
@@ -157,16 +182,20 @@ fn init() -> Result<Uia, String> {
             cache.SetAutomationElementMode(AutomationElementMode_Full)?;
             cache
         };
+        let state_cache = crate::act::state_cache(&automation)?;
         Ok(Uia {
             automation,
             cache,
+            state_cache,
+            held: std::collections::VecDeque::new(),
+            next_id: 1,
             _com: com,
         })
     })();
     made.map_err(|e| format!("UI Automation is unavailable: {e}"))
 }
 
-fn role(id: UIA_CONTROLTYPE_ID) -> Role {
+pub(crate) fn role(id: UIA_CONTROLTYPE_ID) -> Role {
     match id.0 {
         50000 => Role::Button,
         50001 => Role::Calendar,
@@ -213,7 +242,7 @@ fn role(id: UIA_CONTROLTYPE_ID) -> Role {
     }
 }
 
-fn text(b: &windows::core::BSTR) -> String {
+pub(crate) fn text(b: &windows::core::BSTR) -> String {
     String::from_utf16_lossy(b)
 }
 
@@ -227,7 +256,7 @@ pub fn is_format_mark(c: char) -> bool {
     )
 }
 
-fn visible_text(s: String) -> String {
+pub(crate) fn visible_text(s: String) -> String {
     if s.chars().any(is_format_mark) {
         s.chars().filter(|&c| !is_format_mark(c)).collect()
     } else {
@@ -240,7 +269,7 @@ fn visible_text(s: String) -> String {
 /// program's data type, not anything on screen, so it counts as no name.
 /// PascalCase segments only, at least three, so web addresses, file names and
 /// version numbers never match.
-fn is_type_name(s: &str) -> bool {
+pub(crate) fn is_type_name(s: &str) -> bool {
     let base = s.split(['`', '[']).next().unwrap_or(s);
     let parts: Vec<&str> = base.split('.').collect();
     parts.len() >= 3
@@ -251,7 +280,7 @@ fn is_type_name(s: &str) -> bool {
         })
 }
 
-fn clip(s: String, max: usize) -> String {
+pub(crate) fn clip(s: String, max: usize) -> String {
     let s = s.trim();
     match s.char_indices().nth(max) {
         Some((i, _)) => format!("{}…", &s[..i]),
@@ -261,7 +290,7 @@ fn clip(s: String, max: usize) -> String {
 
 /// Reads the cached properties of one element. Missing properties take
 /// harmless defaults; a control is never dropped for one unreadable value.
-fn node(e: &IUIAutomationElement, parent: Option<u32>, depth: u16) -> UiNode {
+pub(crate) fn node(e: &IUIAutomationElement, parent: Option<u32>, depth: u16) -> UiNode {
     let flag = |p: UIA_PROPERTY_ID| -> bool {
         // SAFETY: reads a property that is in the cache request.
         unsafe { e.GetCachedPropertyValue(p) }
@@ -299,6 +328,22 @@ fn node(e: &IUIAutomationElement, parent: Option<u32>, depth: u16) -> UiNode {
                 1 => Some(true),
                 _ => None,
             });
+        let selected = actions
+            .select
+            .then(|| flag(UIA_SelectionItemIsSelectedPropertyId));
+        let expanded = actions
+            .expand
+            .then(|| {
+                e.GetCachedPropertyValue(UIA_ExpandCollapseExpandCollapseStatePropertyId)
+                    .ok()
+            })
+            .flatten()
+            .and_then(|v| i32::try_from(&v).ok())
+            .and_then(|s| match s {
+                0 => Some(false),    // collapsed
+                1 | 2 => Some(true), // expanded, partly expanded
+                _ => None,           // a leaf: nothing to open
+            });
         let r = e.CachedBoundingRectangle().unwrap_or_default();
         UiNode {
             role: e.CachedControlType().map(role).unwrap_or(Role::Unknown),
@@ -328,13 +373,15 @@ fn node(e: &IUIAutomationElement, parent: Option<u32>, depth: u16) -> UiNode {
             value,
             read_only,
             checked,
+            selected,
+            expanded,
             parent,
             depth,
         }
     }
 }
 
-fn snapshot(uia: &Uia, window: Handle, limit: usize) -> Result<UiTree, UiaError> {
+fn snapshot(uia: &mut Uia, window: Handle, limit: usize) -> Result<UiTree, UiaError> {
     let started = Instant::now();
     // SAFETY: Windows validates the handle; the cache request is ours.
     let root = unsafe {
@@ -347,6 +394,7 @@ fn snapshot(uia: &Uia, window: Handle, limit: usize) -> Result<UiTree, UiaError>
     // Elements to ask one more question after the walk (see below).
     let mut claims_focus = Vec::new();
     let mut drop_downs = Vec::new();
+    let mut elements = Vec::new();
     // Iterative pre-order walk over the cached tree; no calls into the app.
     let mut stack: Vec<(IUIAutomationElement, Option<u32>, u16)> = vec![(root, None, 0)];
     while let Some((e, parent, depth)) = stack.pop() {
@@ -363,6 +411,7 @@ fn snapshot(uia: &Uia, window: Handle, limit: usize) -> Result<UiTree, UiaError>
             drop_downs.push((index as usize, e.clone()));
         }
         nodes.push(n);
+        elements.push(e.clone());
         // SAFETY: reads cached children; an element without children may return
         // an error or an empty array, both meaning "none".
         if let Ok(children) = unsafe { e.GetCachedChildren() } {
@@ -380,7 +429,18 @@ fn snapshot(uia: &Uia, window: Handle, limit: usize) -> Result<UiTree, UiaError>
     for (i, e) in &drop_downs {
         nodes[*i].value = selected_item(e);
     }
+    let id = uia.next_id;
+    uia.next_id += 1;
+    if uia.held.len() >= HELD_SNAPSHOTS {
+        uia.held.pop_front();
+    }
+    uia.held.push_back(Held {
+        id,
+        elements,
+        seen: nodes.iter().map(|n| (n.role, n.name.clone())).collect(),
+    });
     Ok(UiTree {
+        id,
         nodes,
         truncated,
         elapsed: started.elapsed(),
@@ -443,6 +503,33 @@ impl Automation {
         Self {
             worker: Worker::new("uia", init),
         }
+    }
+
+    /// Does `verb` to node `node` of snapshot `tree`, after checking the
+    /// element is still what that snapshot saw. See act.rs.
+    pub async fn act(
+        &self,
+        tree: u64,
+        node: u32,
+        verb: crate::act::Verb,
+    ) -> Result<crate::act::Done, crate::act::ActError> {
+        self.worker
+            .run(crate::act::ACT_TIMEOUT, move |uia| {
+                crate::act::act(uia, tree, node, &verb)
+            })
+            .await?
+    }
+
+    /// Brings `window` to the front and checks that it is. UI Automation's
+    /// SetFocus on the window: from a background process it put the window
+    /// in front 20 of 20 times on Calculator, Character Map and Explorer,
+    /// where plain SetForegroundWindow managed 7 (Windows' foreground lock).
+    pub async fn bring_to_front(&self, window: Handle) -> Result<(), crate::act::ActError> {
+        self.worker
+            .run(crate::act::ACT_TIMEOUT, move |uia| {
+                crate::act::bring_to_front(uia, window)
+            })
+            .await?
     }
 
     /// All controls in `window`'s control view, at most `NODE_LIMIT`.

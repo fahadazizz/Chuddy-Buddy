@@ -22,10 +22,18 @@ pub struct Element {
     pub actions: Actions,
     pub value: Option<String>,
     pub checked: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
     /// Read-only facts shown inside the control, such as a file row's
     /// "Date modified: 12/23/2026 9:07 AM".
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub details: Vec<String>,
+    /// Where text typed "into" this control goes, when that is a field inside
+    /// it (a list row's editable Name cell); None: the control itself.
+    #[serde(skip)]
+    pub text_node: Option<usize>,
     /// Index of the source node in the UI tree.
     #[serde(skip)]
     pub node: usize,
@@ -196,30 +204,45 @@ fn is_row(role: Role) -> bool {
 /// Explorer's Name cell, which reports itself editable because a file can be
 /// renamed in place: the row already stands for it, and two marks for one
 /// file would only confuse.
+///
+/// The row remembers the cell as where its text goes (`text_node`): typing a
+/// new name "into the row" reaches the field the app made editable.
 fn drop_cells_repeating_their_row(nodes: &[UiNode], kept: &mut Vec<Element>) {
-    let repeats: Vec<bool> = kept
+    // (cell, its row) for each cell that only repeats its row's name.
+    let folds: Vec<(usize, usize)> = kept
         .iter()
-        .map(|cell| {
-            let Some(value) = cell
+        .enumerate()
+        .filter_map(|(ci, cell)| {
+            let value = cell
                 .value
                 .as_deref()
                 .map(str::trim)
-                .filter(|v| !v.is_empty())
-            else {
-                return false;
-            };
+                .filter(|v| !v.is_empty())?;
             let plain_field = !(cell.actions.invoke || cell.actions.toggle || cell.actions.expand);
-            plain_field
-                && kept.iter().any(|row| {
-                    is_row(row.role)
-                        && row.node != cell.node
-                        && row.name.trim() == value
-                        && is_ancestor(nodes, row.node, cell.node)
-                })
+            if !plain_field {
+                return None;
+            }
+            let ri = kept.iter().position(|row| {
+                is_row(row.role)
+                    && row.node != cell.node
+                    && row.name.trim() == value
+                    && is_ancestor(nodes, row.node, cell.node)
+            })?;
+            Some((ci, ri))
         })
         .collect();
-    let mut flags = repeats.into_iter();
-    kept.retain(|_| !flags.next().unwrap_or(false));
+    for &(ci, ri) in &folds {
+        let cell = &kept[ci];
+        if cell.actions.value && !nodes[cell.node].read_only {
+            let node = cell.node;
+            kept[ri].text_node = Some(node);
+        }
+    }
+    let mut i = 0;
+    kept.retain(|_| {
+        i += 1;
+        !folds.iter().any(|&(ci, _)| ci == i - 1)
+    });
 }
 
 /// Share of a container that kept controls inside it must cover before the
@@ -329,7 +352,10 @@ pub fn select(nodes: &[UiNode], visible: Rect, limit: usize) -> Selection {
             actions: n.actions,
             value: n.value.clone(),
             checked: n.checked,
+            selected: n.selected,
+            expanded: n.expanded,
             details: Vec::new(),
+            text_node: None,
             node: i,
         };
         // A wrapper and the control it wraps share one box: keep the inner one,
@@ -472,6 +498,8 @@ mod tests {
             value: None,
             read_only: false,
             checked: None,
+            selected: None,
+            expanded: None,
             parent,
             depth,
         }
@@ -603,6 +631,9 @@ mod tests {
                 (Role::ListItem, "beta-budget")
             ]
         );
+        // Text typed "into" the first row goes to its Name cell.
+        assert_eq!(s.elements[0].text_node, Some(3));
+        assert_eq!(s.elements[1].text_node, None, "its Name cell is read-only");
     }
 
     #[test]
@@ -1034,7 +1065,10 @@ mod tests {
             actions: Actions::default(),
             value: None,
             checked: None,
+            selected: None,
+            expanded: None,
             details: Vec::new(),
+            text_node: None,
             node: 0,
         }
     }

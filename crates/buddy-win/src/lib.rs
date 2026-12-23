@@ -1,17 +1,22 @@
 //! Every Win32 call Buddy makes lives in this crate, so `unsafe` stays in one
 //! place and each block states why it is sound.
 
+pub mod act;
 pub mod capture;
 mod com;
 pub mod display;
 pub mod hotkey;
+pub mod input;
 pub mod ocr;
+pub mod presence;
 pub mod uia;
 pub mod worker;
 
+pub use act::{ActError, Check, Done, Method, Refusal, Verb};
 pub use capture::{CaptureError, Capturer, Frame};
 pub use display::{Handle, Monitor, WindowInfo, foreground_window, monitors, window_info};
 pub use hotkey::{HotkeyError, HotkeyThread, StopPress};
+pub use input::InputError;
 pub use ocr::{Filter, OcrError, OcrLine, OcrWord, Prep, Reader};
 pub use uia::{Actions, Automation, UiNode, UiTree, UiaError, is_format_mark};
 pub use worker::WorkerError;

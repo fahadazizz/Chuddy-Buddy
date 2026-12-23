@@ -2,6 +2,7 @@
 //! UI Automation and OCR, with numbered controls a model can refer to.
 
 pub mod check;
+pub mod hands;
 pub mod marks;
 pub mod select;
 
@@ -88,6 +89,10 @@ pub struct Observation {
     pub timings: Timings,
     /// Why parts of the picture may be missing, in plain words.
     pub warnings: Vec<String>,
+    /// The UI Automation snapshot the elements came from: actions on them go
+    /// through it (hands.rs). None when the controls couldn't be read.
+    #[serde(skip)]
+    pub tree: Option<u64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -107,6 +112,8 @@ pub struct Eyes {
     reader: Reader,
     /// Chromium windows already read once (see `CHROMIUM_WARMUP`).
     warmed: Mutex<HashSet<buddy_win::Handle>>,
+    /// How fast each app showed the effect of recent actions (hands.rs).
+    pace: Mutex<std::collections::HashMap<String, Vec<std::time::Duration>>>,
 }
 
 /// Chromium (Chrome, Edge, Brave, Electron apps) builds its accessibility tree
@@ -244,6 +251,7 @@ impl Eyes {
             elements: Vec::new(),
             truncated: false,
         };
+        let tree_id = tree.as_ref().and_then(|t| t.as_ref().ok()).map(|t| t.id);
         let (selection, app_texts) = match tree {
             Some(Ok(tree)) => {
                 if tree.truncated {
@@ -305,6 +313,7 @@ impl Eyes {
                 total_ms: ms(started.elapsed()),
             },
             warnings,
+            tree: tree_id,
         })
     }
 }
@@ -375,6 +384,12 @@ impl Observation {
             if let Some(c) = e.checked {
                 out.push_str(if c { " checked" } else { " unchecked" });
             }
+            if e.selected == Some(true) {
+                out.push_str(" selected");
+            }
+            if let Some(x) = e.expanded {
+                out.push_str(if x { " open" } else { " closed" });
+            }
             if !e.details.is_empty() {
                 let _ = write!(out, " ({})", short(&e.details.join("; "), 240));
             }
@@ -443,7 +458,10 @@ mod tests {
             actions: Actions::default(),
             value: None,
             checked: None,
+            selected: None,
+            expanded: None,
             details: Vec::new(),
+            text_node: None,
             node: 0,
         }];
         let lines = vec![
@@ -473,10 +491,13 @@ mod tests {
             actions: Actions::default(),
             value: Some("alpha report 2024".into()),
             checked: None,
+            selected: None,
+            expanded: None,
             details: vec![
                 "Date modified: 12/23/2026 9:07 AM".into(),
                 "Size: 1 KB".into(),
             ],
+            text_node: None,
             node: 0,
         };
         let lines = vec![

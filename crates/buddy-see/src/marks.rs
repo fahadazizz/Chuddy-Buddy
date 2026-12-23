@@ -196,7 +196,10 @@ mod tests {
             actions: Actions::default(),
             value: None,
             checked: None,
+            selected: None,
+            expanded: None,
             details: Vec::new(),
+            text_node: None,
             node: 0,
         }
     }

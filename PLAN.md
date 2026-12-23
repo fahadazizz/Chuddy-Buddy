@@ -84,9 +84,7 @@
    - total ≤ 30 ms;
    - abort instantly if a physical event arrives mid-lease;
    - hover menus hold the lease visibly (overlay turns amber) until done.
-- **Buddy's own pointer:** a click-through, topmost, no-activate layered window excluded from capture.
-  - It glides along minimum-jerk curves (about 250–600 ms, distance-scaled) to each target and stays parked there.
-  - It shows intent before acting ("going to Save →") and a pulse on success or a shake on failure.
+- **One pointer, shared (decided 2026-12-23).** Buddy uses the real cursor; there is no second, Buddy-only pointer or overlay. While the user moves the mouse or types, Buddy does not touch input; if the user does so during a Buddy action, Buddy stops at once and gives control back.
 - **Optional isolation mode (later):** run tasks inside a Hyper-V VM or Windows Sandbox. Buddy then has a fully independent pointer and keyboard.
 
 ## 7. Verification, recovery, safety
@@ -129,10 +127,25 @@ Workspace crates:
   - *Accept:* the stop hotkey works within 100 ms under load.
 - **M1. Eyes.** WGC capture per monitor, UIA snapshot, set-of-marks render, OCR.
   - *Accept:* element boxes align within 2 px with the screenshot at 100/125/150/225% DPI on two monitors.
-- **M2. Hands.** UIA patterns, verified keyboard, borrowed-pointer clicks, overlay pointer.
-  - *Accept:* 200 scripted actions on Notepad, Explorer, Settings and Edge with ≥99% verified success.
-  - *Accept:* 0 actions while the user's hand moves.
-  - *Accept:* the user's cursor is restored every time.
+- **M2. Hands.** Every action is an intent on an element with an expected effect, and reports what actually happened: `act(element, verb, expectation) -> Verified(changes) | NoEffect | Unexpected(changes) | Refused(reason)`.
+  - *Build order:*
+    1. element identity, re-checked right before every action (never act on a stale element);
+    2. semantic actions (Invoke, Toggle, SelectionItem, ExpandCollapse, Value, ScrollItem), each with its own read-back check;
+    3. a before/after change report for every action;
+    4. keyboard only into the verified focus, every held key released on stop or error;
+    5. input ownership: the user's own input pauses Buddy; pointer use as a short lease with the cursor put back.
+  - *Rules:* no automatic retry of press, type or send (the brain decides); refuse password fields for typing and elevated windows up front; timeouts adapt to each app's measured speed.
+  - *Accept:* 200+ scripted actions on real system apps (Settings: navigation and search only, Explorer in a temp folder, Calculator, Brave with a throwaway profile, and a few more), with ≥99% verified success, 0 false "verified", 0 actions on a wrong element.
+  - *Accept:* 0 actions while the user's hand moves; the cursor is put back every time.
+  - *Accept:* failure cases handled: element gone mid-action, a dialog interrupts, the app hangs, an elevated target, the user grabs the mouse, stop pressed mid-typing.
+  - *Finalization:* measured action latency, no leaks over long runs, every action logged; Buddy behaves as a system controller that knows whether each step worked, not a button clicker.
+  - *Status (2026-12-23), measured* (`cargo test --release -p buddy-see --test acceptance -- --ignored --nocapture --test-threads=1`; every action logged to `target/tmp/acceptance/`):
+    - truth read independently after every action (arithmetic model, the disk, the page's own state line, the control's state in a new look): Calculator 98/98, Explorer 39/39, Brave 46/46 verified and correct; Character Map 12/12 correct (11 verified, a click on blank background rightly not); refusals 11/11 right; 0 false "verified", 0 wrong refusals. Actions the person's own mouse or keyboard touched are reported as such and kept out of the score.
+    - failure cases on real apps: outdated look, closed window, disabled, password, unknown control, Ctrl+Alt+Delete, administrator window (press, keys, type, click), the person busy (Buddy waits, then does not act), the person starts mid-typing (stops within 32 characters), another window jumps in front mid-typing (0 keystrokes reach it).
+    - pointer: every click puts the cursor back; clicks on drawn content (no control) are verified by the pixels at the spot, and a click on blank background is not called done.
+    - soak: 300 Calculator actions, 300 verified; from action 50 to 300 memory +0.6 MB, handles +2, GDI 0.
+    - latency: action 6-15 ms median; settle 47 ms median with an expectation, ~330 ms without one (waits for 250 ms of stable screen).
+    - not covered yet: Settings (the user's own Settings window was open: skipped, not ours); an app hanging during an action (the timeout path is in code, not exercised on a real app in M2).
 - **M3. Voice.** Live session with compression and resumption, push-to-talk, barge-in, transcripts.
   - *Accept:* a 30-minute session survives `goAway`.
   - *Accept:* "stop" interrupts within 300 ms.

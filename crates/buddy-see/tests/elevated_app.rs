@@ -81,6 +81,18 @@ async fn an_elevated_window_is_reported_up_front() {
         obs.warnings
     );
 
+    // Buddy's hands refuse up front, with the real reason, on every path.
+    let center = obs.window.as_ref().map(|w| w.rect.center()).unwrap();
+    let refusals = [
+        (
+            "press",
+            eyes.act(&obs, 1, buddy_win::Verb::Press, None).await,
+        ),
+        ("keys", eyes.press_keys(&obs, None, "Escape", None).await),
+        ("type", eyes.type_text(&obs, None, "x", None).await),
+        ("click", eyes.click_at(&obs, center, None).await),
+    ];
+
     // SAFETY: asks the window to close; Windows may refuse (see above).
     let _ = unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -89,6 +101,14 @@ async fn an_elevated_window_is_reported_up_front() {
         eprintln!("Task Manager is still open: Windows does not let this test close it");
     }
 
+    for (what, r) in &refusals {
+        eprintln!("  {what}: {:?}", r.outcome);
+        assert!(
+            matches!(&r.outcome, buddy_see::hands::Outcome::Refused { reason } if reason.contains("administrator")),
+            "{what} must be refused as an administrator window: {:?}",
+            r.outcome
+        );
+    }
     assert_eq!(
         obs.window.as_ref().map(|w| w.handle.0),
         Some(hwnd),

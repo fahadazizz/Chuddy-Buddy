@@ -139,10 +139,15 @@ pub enum ChordError {
     Reserved,
 }
 
-impl std::str::FromStr for Chord {
-    type Err = ChordError;
+impl Chord {
+    /// A key press for Buddy to make in an app ("Enter", "F2", "Ctrl+S"):
+    /// like a hotkey, but a plain key is fine, since it is sent, not listened
+    /// for. Ctrl+Alt+Delete stays Windows' own.
+    pub fn press(s: &str) -> Result<Self, ChordError> {
+        Self::parse(s, false)
+    }
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+    fn parse(s: &str, hotkey: bool) -> Result<Self, ChordError> {
         let tokens: Vec<&str> = s.split('+').map(str::trim).collect();
         if tokens.iter().all(|t| t.is_empty()) {
             return Err(ChordError::Empty);
@@ -172,13 +177,24 @@ impl std::str::FromStr for Chord {
         };
         let chord = Self { modifiers, key };
         let shift_only = modifiers == Modifiers::SHIFT;
-        if (modifiers.is_empty() && !key.standalone()) || (shift_only && key.types_text()) {
+        if hotkey
+            && ((modifiers.is_empty() && !key.standalone()) || (shift_only && key.types_text()))
+        {
             return Err(ChordError::NeedsModifier(chord.to_string()));
         }
         if modifiers == Modifiers::CTRL.with(Modifiers::ALT) && key.vk == 0x2E {
             return Err(ChordError::Reserved);
         }
         Ok(chord)
+    }
+}
+
+impl std::str::FromStr for Chord {
+    type Err = ChordError;
+
+    /// A hotkey Buddy listens for (see `press` for keys Buddy sends).
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s, true)
     }
 }
 
@@ -265,6 +281,27 @@ mod tests {
         assert!(matches!(chord("Ctrl+F0"), Err(ChordError::UnknownKey(_))));
         assert!(matches!(chord("Ctrl+F01"), Err(ChordError::UnknownKey(_))));
         assert_eq!(chord("Ctrl+Alt+Delete"), Err(ChordError::Reserved));
+    }
+
+    #[test]
+    fn keys_buddy_sends_may_be_plain_but_never_ctrl_alt_delete() {
+        for k in [
+            "Enter", "Esc", "A", "Shift+A", "F2", "Ctrl+S", "Alt+F4", "Tab",
+        ] {
+            assert!(Chord::press(k).is_ok(), "{k}");
+        }
+        assert_eq!(Chord::press("Enter").unwrap().key.vk(), 0x0D);
+        assert!(
+            Chord::press("Ctrl+S")
+                .unwrap()
+                .modifiers
+                .contains(Modifiers::CTRL)
+        );
+        assert!(matches!(
+            Chord::press("Ctrl+Alt+Delete"),
+            Err(ChordError::Reserved)
+        ));
+        assert!(Chord::press("Ctrl+").is_err());
     }
 
     #[test]

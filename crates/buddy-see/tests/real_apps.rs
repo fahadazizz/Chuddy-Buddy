@@ -13,87 +13,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use buddy_see::{Eyes, Observation, Options, marks};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, PostMessageW, SetForegroundWindow, WM_CLOSE,
-};
-use windows::core::BOOL;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
-#[derive(Debug, Clone)]
-struct Top {
-    hwnd: isize,
-    title: String,
-    class: String,
-    pid: u32,
-}
-
-fn top_windows() -> Vec<Top> {
-    unsafe extern "system" fn each(h: HWND, data: LPARAM) -> BOOL {
-        // SAFETY: `data` is the Vec below, alive for the whole enumeration.
-        let list = unsafe { &mut *(data.0 as *mut Vec<Top>) };
-        // SAFETY: plain queries on a window Windows just handed us.
-        if unsafe { IsWindowVisible(h) }.as_bool() {
-            let mut buf = [0u16; 512];
-            // SAFETY: as above; the buffer outlives the call.
-            let n = unsafe { GetWindowTextW(h, &mut buf) }.max(0) as usize;
-            let title = String::from_utf16_lossy(&buf[..n]);
-            // SAFETY: as above.
-            let n = unsafe { GetClassNameW(h, &mut buf) }.max(0) as usize;
-            let class = String::from_utf16_lossy(&buf[..n]);
-            let mut pid = 0;
-            // SAFETY: as above.
-            unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-            list.push(Top {
-                hwnd: h.0 as isize,
-                title,
-                class,
-                pid,
-            });
-        }
-        true.into()
-    }
-    let mut list = Vec::new();
-    // SAFETY: the callback only writes into `list`, which outlives the call.
-    let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut list as *mut _ as isize)) };
-    list
-}
-
-async fn wait_for(what: &str, pick: impl Fn(&Top) -> bool) -> Top {
-    let t = Instant::now();
-    loop {
-        if let Some(w) = top_windows().into_iter().find(|w| pick(w)) {
-            return w;
-        }
-        assert!(t.elapsed() < Duration::from_secs(20), "{what}: no window");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-async fn bring_to_front(w: &Top) {
-    let h = HWND(w.hwnd as *mut _);
-    let t = Instant::now();
-    loop {
-        // SAFETY: plain calls on a live top-level window.
-        unsafe {
-            let _ = SetForegroundWindow(h);
-            if GetForegroundWindow() == h {
-                return;
-            }
-        }
-        assert!(
-            t.elapsed() < Duration::from_secs(3),
-            "\"{}\" could not be brought to the front",
-            w.title
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-fn close(w: &Top) {
-    // SAFETY: asks the window to close, as its close button would.
-    let _ = unsafe { PostMessageW(Some(HWND(w.hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-}
+mod common;
+use common::{Top, bring_to_front, close, top_windows, wait_for};
 
 fn edit_distance(a: &str, b: &str) -> usize {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
