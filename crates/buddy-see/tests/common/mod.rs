@@ -18,12 +18,25 @@ pub struct Top {
     pub pid: u32,
 }
 
+/// Shown windows. A cloaked one (a closed Store app kept suspended, a
+/// window on another virtual desktop) is not on screen, so it is left out.
 pub fn top_windows() -> Vec<Top> {
     unsafe extern "system" fn each(h: HWND, data: LPARAM) -> BOOL {
         // SAFETY: `data` is the Vec below, alive for the whole enumeration.
         let list = unsafe { &mut *(data.0 as *mut Vec<Top>) };
         // SAFETY: plain queries on a window Windows just handed us.
-        if unsafe { IsWindowVisible(h) }.as_bool() {
+        let mut cloaked = 0u32;
+        // SAFETY: as above; DWMWA_CLOAKED writes a u32.
+        let _ = unsafe {
+            windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                h,
+                windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut _,
+                4,
+            )
+        };
+        // SAFETY: as above.
+        if unsafe { IsWindowVisible(h) }.as_bool() && cloaked == 0 {
             let mut buf = [0u16; 512];
             // SAFETY: as above; the buffer outlives the call.
             let n = unsafe { GetWindowTextW(h, &mut buf) }.max(0) as usize;

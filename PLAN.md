@@ -140,12 +140,12 @@ Workspace crates:
   - *Accept:* failure cases handled: element gone mid-action, a dialog interrupts, the app hangs, an elevated target, the user grabs the mouse, stop pressed mid-typing.
   - *Finalization:* measured action latency, no leaks over long runs, every action logged; Buddy behaves as a system controller that knows whether each step worked, not a button clicker.
   - *Status (2026-12-23), measured* (`cargo test --release -p buddy-see --test acceptance -- --ignored --nocapture --test-threads=1`; every action logged to `target/tmp/acceptance/`):
-    - truth read independently after every action (arithmetic model, the disk, the page's own state line, the control's state in a new look): Calculator 98/98, Explorer 39/39, Brave 46/46 verified and correct; Character Map 12/12 correct (11 verified, a click on blank background rightly not); refusals 11/11 right; 0 false "verified", 0 wrong refusals. Actions the person's own mouse or keyboard touched are reported as such and kept out of the score.
+    - truth read independently after every action (arithmetic model, the disk, the page's own state line, the control's state in a new look): Calculator 98/98, Explorer 39/39, Brave 46/46, Settings 25/25 (11 pages twice, 3 searches; nothing changed) verified and correct; Character Map 12/12 correct (11 verified, a click on blank background rightly not); refusals 11/11 right; 0 false "verified", 0 wrong refusals. Actions the person's own mouse or keyboard touched are reported as such and kept out of the score.
     - failure cases on real apps: outdated look, closed window, disabled, password, unknown control, Ctrl+Alt+Delete, administrator window (press, keys, type, click), the person busy (Buddy waits, then does not act), the person starts mid-typing (stops within 32 characters), another window jumps in front mid-typing (0 keystrokes reach it).
     - pointer: every click puts the cursor back; clicks on drawn content (no control) are verified by the pixels at the spot, and a click on blank background is not called done.
     - soak: 300 Calculator actions, 300 verified; from action 50 to 300 memory +0.6 MB, handles +2, GDI 0.
-    - latency: action 6-15 ms median; settle 47 ms median with an expectation, ~330 ms without one (waits for 250 ms of stable screen).
-    - not covered yet: Settings (the user's own Settings window was open: skipped, not ours); an app hanging during an action (the timeout path is in code, not exercised on a real app in M2).
+    - latency: action 6-15 ms median (Settings 103 ms: it switches pages before the selection reads back); settle 47 ms median with an expectation, ~330 ms without one (waits for 250 ms of stable screen).
+    - not covered yet: an app hanging during an action (the timeout path is in code, not exercised on a real app in M2).
 - **M3. Voice.** Live session with compression and resumption, push-to-talk, barge-in, transcripts.
   - *Accept:* a 30-minute session survives `goAway`.
   - *Accept:* "stop" interrupts within 300 ms.
