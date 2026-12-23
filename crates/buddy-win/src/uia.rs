@@ -49,8 +49,11 @@ pub struct UiNode {
     pub focusable: bool,
     pub focused: bool,
     pub actions: Actions,
-    /// Current text of an editable control. Never read for password fields.
+    /// Current text of a control with a value. Never read for password fields.
     pub value: Option<String>,
+    /// The value can be read but not changed: a file's date in Explorer's
+    /// list, a read-only field. Information, not something to type into.
+    pub read_only: bool,
     /// Checked state of a toggle (None if indeterminate or not a toggle).
     pub checked: Option<bool>,
     pub parent: Option<u32>,
@@ -128,6 +131,7 @@ fn init() -> Result<Uia, String> {
                 cache.AddProperty(p)?;
             }
             cache.AddProperty(UIA_ValueValuePropertyId)?;
+            cache.AddProperty(UIA_ValueIsReadOnlyPropertyId)?;
             cache.AddProperty(UIA_ToggleToggleStatePropertyId)?;
             cache.SetTreeScope(TreeScope_Subtree)?;
             cache.SetTreeFilter(&automation.ControlViewCondition()?)?;
@@ -195,6 +199,24 @@ fn text(b: &windows::core::BSTR) -> String {
     String::from_utf16_lossy(b)
 }
 
+/// Invisible formatting characters some apps wrap text in (Explorer puts
+/// left-to-right marks around every date). They mean nothing to a reader and
+/// break exact matching, so they are removed; all visible text is kept as is.
+fn is_format_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+    )
+}
+
+fn visible_text(s: String) -> String {
+    if s.chars().any(is_format_mark) {
+        s.chars().filter(|&c| !is_format_mark(c)).collect()
+    } else {
+        s
+    }
+}
+
 fn clip(s: String, max: usize) -> String {
     let s = s.trim();
     match s.char_indices().nth(max) {
@@ -228,7 +250,8 @@ fn node(e: &IUIAutomationElement, parent: Option<u32>, depth: u16) -> UiNode {
             .then(|| e.GetCachedPropertyValue(UIA_ValueValuePropertyId).ok())
             .flatten()
             .and_then(|v: VARIANT| windows::core::BSTR::try_from(&v).ok())
-            .map(|b| clip(text(&b), MAX_VALUE_CHARS));
+            .map(|b| clip(visible_text(text(&b)), MAX_VALUE_CHARS));
+        let read_only = actions.value && flag(UIA_ValueIsReadOnlyPropertyId);
         let checked = actions
             .toggle
             .then(|| {
@@ -247,7 +270,7 @@ fn node(e: &IUIAutomationElement, parent: Option<u32>, depth: u16) -> UiNode {
             role: e.CachedControlType().map(role).unwrap_or(Role::Unknown),
             name: e
                 .CachedName()
-                .map(|b| clip(text(&b), MAX_NAME_CHARS))
+                .map(|b| clip(visible_text(text(&b)), MAX_NAME_CHARS))
                 .unwrap_or_default(),
             automation_id: e.CachedAutomationId().map(|b| text(&b)).unwrap_or_default(),
             class: e.CachedClassName().map(|b| text(&b)).unwrap_or_default(),
@@ -266,6 +289,7 @@ fn node(e: &IUIAutomationElement, parent: Option<u32>, depth: u16) -> UiNode {
                 .unwrap_or(false),
             actions,
             value,
+            read_only,
             checked,
             parent,
             depth,
@@ -341,5 +365,18 @@ impl Automation {
                 snapshot(uia, window, Self::NODE_LIMIT)
             })
             .await?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invisible_format_marks_are_removed_and_visible_text_kept() {
+        let explorer_date = "\u{200e}12/\u{200e}23/\u{200e}2026 \u{200f}\u{200e}9:07 AM".to_owned();
+        assert_eq!(visible_text(explorer_date), "12/23/2026 9:07 AM");
+        let plain = "Total: $1,284.50 \u{2014} caf\u{e9} \u{202f}9:07".to_owned();
+        assert_eq!(visible_text(plain.clone()), plain);
     }
 }

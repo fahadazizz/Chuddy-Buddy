@@ -18,10 +18,25 @@ use serde::Serialize;
 
 pub use select::{Element, Selection, TextItem, select, select_texts};
 
+/// Which pixels OCR reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum OcrScope {
+    /// The active window's visible part; the whole screen when no window is
+    /// active. Other windows' text stays out of what the model is told: on
+    /// four real apps it was 14-68 % of the text, unrelated to the task and
+    /// possibly private (tests/real_apps.rs).
+    #[default]
+    ActiveWindow,
+    /// The whole monitor, other windows included. Only when the person asks
+    /// about the screen as a whole.
+    Screen,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
     /// Read text with OCR too (slower; needed where UI Automation is blind).
     pub ocr: bool,
+    pub ocr_scope: OcrScope,
     /// How the screen is prepared for OCR; see [`Prep::SCREEN`].
     pub ocr_prep: Prep,
     /// Most controls to number.
@@ -34,6 +49,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             ocr: true,
+            ocr_scope: OcrScope::ActiveWindow,
             ocr_prep: Prep::SCREEN,
             element_limit: 300,
             text_limit: 400,
@@ -62,10 +78,12 @@ pub struct Observation {
     /// Static text the app reports through UI Automation. Exact.
     pub app_texts: Vec<TextItem>,
     /// Text read from pixels where the app reports none (images, canvases,
-    /// other windows). Approximate: Windows OCR gets about 1 in 5 number or
-    /// symbol tokens wrong on small UI text, and a second read can't tell
-    /// which (tests/ocr_bench.rs).
+    /// apps without accessibility). Approximate: Windows OCR gets about 1 in 5
+    /// number or symbol tokens wrong on small UI text, and a second read can't
+    /// tell which (tests/ocr_bench.rs).
     pub ocr_texts: Vec<OcrLine>,
+    /// What `ocr_texts` covers.
+    pub ocr_scope: OcrScope,
     pub timings: Timings,
     /// Why parts of the picture may be missing, in plain words.
     pub warnings: Vec<String>,
@@ -110,13 +128,18 @@ fn ocr_only(lines: Vec<OcrLine>, elements: &[Element], app_texts: &[TextItem]) -
             let c = line.rect.center();
             let text = line.text.to_lowercase();
             let in_app_text = app_texts.iter().any(|t| t.rect.contains(c));
-            let names_a_control = elements.iter().any(|e| {
-                e.rect.contains(c) && !e.name.is_empty() && {
-                    let name = e.name.to_lowercase();
-                    name.contains(&text) || text.contains(&name)
-                }
+            // OCR of a control's own name, value or details adds nothing.
+            let repeats_a_control = elements.iter().any(|e| {
+                e.rect.contains(c)
+                    && std::iter::once(&e.name)
+                        .chain(e.value.as_ref())
+                        .chain(&e.details)
+                        .any(|s| {
+                            let s = s.trim().to_lowercase();
+                            !s.is_empty() && (s.contains(&text) || text.contains(&s))
+                        })
             });
-            !in_app_text && !names_a_control
+            !in_app_text && !repeats_a_control
         })
         .collect()
 }
@@ -160,20 +183,32 @@ impl Eyes {
             ));
         }
 
+        // The pixels OCR reads: the active window's visible part, unless the
+        // whole screen was asked for or no window is active.
+        let scope = match (options.ocr_scope, readable) {
+            (OcrScope::ActiveWindow, None) => OcrScope::Screen,
+            (scope, _) => scope,
+        };
+        let ocr_area = match scope {
+            OcrScope::ActiveWindow => readable.and_then(|w| w.rect.intersect(monitor.rect)),
+            OcrScope::Screen => Some(monitor.rect),
+        };
+
         // OCR starts as soon as the frame exists and runs alongside UI Automation.
         let capture_and_read = async {
             let t = Instant::now();
             let frame = self.capturer.monitor(&monitor).await;
             let capture_time = t.elapsed();
-            let text = match (&frame, options.ocr) {
-                (Ok(f), true) => {
-                    let t = Instant::now();
-                    Some((
-                        self.reader.read(f.clone(), options.ocr_prep).await,
-                        t.elapsed(),
-                    ))
-                }
+            let pixels = match (&frame, options.ocr, ocr_area) {
+                (Ok(f), true, Some(area)) => f.crop(area),
                 _ => None,
+            };
+            let text = match pixels {
+                Some(p) => {
+                    let t = Instant::now();
+                    Some((self.reader.read(p, options.ocr_prep).await, t.elapsed()))
+                }
+                None => None,
             };
             (frame, capture_time, text)
         };
@@ -261,6 +296,7 @@ impl Eyes {
             elements_truncated: selection.truncated,
             app_texts,
             ocr_texts,
+            ocr_scope: scope,
             timings: Timings {
                 capture_ms: ms(capture_time),
                 uia_ms: ms(uia_time),
@@ -338,6 +374,9 @@ impl Observation {
             if let Some(c) = e.checked {
                 out.push_str(if c { " checked" } else { " unchecked" });
             }
+            if !e.details.is_empty() {
+                let _ = write!(out, " ({})", short(&e.details.join("; "), 240));
+            }
             out.push('\n');
         }
         if !self.app_texts.is_empty() {
@@ -350,8 +389,12 @@ impl Observation {
         if !self.ocr_texts.is_empty() {
             let _ = writeln!(
                 out,
-                "Text read from the screen image (approximate: numbers and symbols are often \
-                 misread; confirm before relying on an exact value):"
+                "Text read from the {} image (approximate: numbers and symbols are often \
+                 misread; confirm before relying on an exact value):",
+                match self.ocr_scope {
+                    OcrScope::ActiveWindow => "window",
+                    OcrScope::Screen => "screen",
+                }
             );
             for l in &self.ocr_texts {
                 let c = l.rect.center();
@@ -399,6 +442,7 @@ mod tests {
             actions: Actions::default(),
             value: None,
             checked: None,
+            details: Vec::new(),
             node: 0,
         }];
         let lines = vec![
@@ -413,6 +457,38 @@ mod tests {
             .map(|l| l.text)
             .collect();
         assert_eq!(kept, ["SALE 50% OFF", "$9"]);
+    }
+
+    #[test]
+    fn ocr_of_a_rows_value_or_details_is_dropped() {
+        let row = Element {
+            id: 1,
+            role: Role::ListItem,
+            name: "alpha report 2024".into(),
+            rect: Rect::new(0, 100, 600, 24),
+            enabled: true,
+            focused: false,
+            password: false,
+            actions: Actions::default(),
+            value: Some("alpha report 2024".into()),
+            checked: None,
+            details: vec![
+                "Date modified: 12/23/2026 9:07 AM".into(),
+                "Size: 1 KB".into(),
+            ],
+            node: 0,
+        };
+        let lines = vec![
+            line("alpha report 2024", Rect::new(20, 103, 150, 18)),
+            line("12/23/2026 9:07 AM", Rect::new(260, 103, 140, 18)),
+            line("1 KB", Rect::new(520, 103, 30, 18)),
+            line("Shared with Sam", Rect::new(20, 300, 140, 18)), // elsewhere
+        ];
+        let kept: Vec<_> = ocr_only(lines, &[row], &[])
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(kept, ["Shared with Sam"]);
     }
 
     #[test]

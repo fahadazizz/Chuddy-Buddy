@@ -1,6 +1,7 @@
 //! On-device text recognition with Windows.Media.Ocr. Nothing leaves the PC.
 //! It reads what UI Automation can't: canvases, games, images, remote desktops.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use crate::com::Mta;
@@ -112,10 +113,11 @@ impl Prep {
     }
 }
 
-fn prepare(frame: &Frame, prep: Prep) -> (u32, u32, Vec<u8>) {
-    let mut pixels = frame.bgra.clone();
+/// The frame as OCR will read it: greyed and enlarged as `prep` says.
+fn prepare(frame: &Frame, prep: Prep) -> (u32, u32, Cow<'_, [u8]>) {
+    let mut pixels = Cow::Borrowed(&frame.bgra[..]);
     if prep.gray {
-        for px in pixels.as_chunks_mut::<4>().0 {
+        for px in pixels.to_mut().as_chunks_mut::<4>().0 {
             // Rec. 601 luma on BGRA.
             let l = ((px[2] as u32 * 299 + px[1] as u32 * 587 + px[0] as u32 * 114) / 1000) as u8;
             *px = [l, l, l, 255];
@@ -125,26 +127,23 @@ fn prepare(frame: &Frame, prep: Prep) -> (u32, u32, Vec<u8>) {
     if scale == 1 {
         return (frame.width, frame.height, pixels);
     }
-    let (w, h) = (frame.width * scale, frame.height * scale);
-    let img = image::RgbaImage::from_raw(frame.width, frame.height, pixels)
-        .expect("frame size matches its buffer");
     let filter = match prep.filter {
-        Filter::Nearest => image::imageops::FilterType::Nearest,
-        Filter::Bilinear => image::imageops::FilterType::Triangle,
-        Filter::CatmullRom => image::imageops::FilterType::CatmullRom,
-        Filter::Lanczos3 => image::imageops::FilterType::Lanczos3,
+        Filter::Nearest => buddy_pixels::Filter::Nearest,
+        Filter::Bilinear => buddy_pixels::Filter::Bilinear,
+        Filter::CatmullRom => buddy_pixels::Filter::CatmullRom,
+        Filter::Lanczos3 => buddy_pixels::Filter::Lanczos3,
     };
-    // The channel order doesn't matter to resampling, so BGRA passes as RGBA.
-    let big = image::imageops::resize(&img, w, h, filter);
-    (w, h, big.into_raw())
+    let big = buddy_pixels::enlarge(&pixels, frame.width, frame.height, scale, filter);
+    (frame.width * scale, frame.height * scale, Cow::Owned(big))
 }
 
 fn recognize(engine: &Engine, frame: &Frame, prep: Prep) -> Result<Vec<OcrLine>, OcrError> {
+    let longest = frame.width.max(frame.height) * prep.scale.clamp(1, 4);
+    if longest > engine.max_dimension {
+        return Err(OcrError::TooLarge(longest, engine.max_dimension));
+    }
     let (w, h, pixels) = prepare(frame, prep);
     let factor = w / frame.width.max(1);
-    if w.max(h) > engine.max_dimension {
-        return Err(OcrError::TooLarge(w.max(h), engine.max_dimension));
-    }
     let buffer = CryptographicBuffer::CreateFromByteArray(&pixels)?;
     let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
         &buffer,
@@ -224,5 +223,45 @@ impl Reader {
         self.worker
             .run(Duration::from_secs(8), move |e| recognize(e, &frame, prep))
             .await?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Where the time of one whole-screen read goes: enlarging (Rust code)
+    /// versus everything after it (Windows). Diagnostic; prints only timings.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "reads the real screen; diagnostic"]
+    async fn stage_timings_of_a_screen_read() {
+        assert!(crate::ensure_per_monitor_v2());
+        let monitor = crate::monitors().remove(0);
+        let frame = crate::Capturer::new().monitor(&monitor).await.unwrap();
+        let engine = init().unwrap();
+        for (name, prep) in [("raw", Prep::RAW), ("screen", Prep::SCREEN)] {
+            let mut prep_t = Vec::new();
+            let mut total_t = Vec::new();
+            for _ in 0..5 {
+                let t = Instant::now();
+                let out = prepare(&frame, prep);
+                prep_t.push(t.elapsed().as_secs_f64() * 1e3);
+                drop(out);
+                let t = Instant::now();
+                recognize(&engine, &frame, prep).unwrap();
+                total_t.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            prep_t.sort_by(f64::total_cmp);
+            total_t.sort_by(f64::total_cmp);
+            eprintln!(
+                "{name:>6} {}x{}: prepare median {:>7.1} ms | whole read median {:>7.1} ms | rest (Windows) {:>6.1} ms",
+                frame.width,
+                frame.height,
+                prep_t[2],
+                total_t[2],
+                total_t[2] - prep_t[2]
+            );
+        }
     }
 }

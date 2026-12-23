@@ -196,6 +196,7 @@ mod tests {
             actions: Actions::default(),
             value: None,
             checked: None,
+            details: Vec::new(),
             node: 0,
         }
     }

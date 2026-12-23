@@ -15,3 +15,10 @@ missing_debug_implementations = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 undocumented_unsafe_blocks = "warn"
+
+# The pixel code runs on every OCR read. Unoptimised it took 2.7 s per screen
+# instead of ~60 ms, which made debug builds and tests crawl. It is
+# non-generic, so its machine code is generated in its own crate and this
+# applies to it alone; everything else stays fully debuggable.
+[profile.dev.package.buddy-pixels]
+opt-level = 3

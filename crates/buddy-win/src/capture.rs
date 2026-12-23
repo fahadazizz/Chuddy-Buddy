@@ -296,6 +296,79 @@ impl Capturer {
 mod tests {
     use super::*;
 
+    /// Where one capture's time goes: session setup, waiting for the first
+    /// frame, and copying it off the GPU. Diagnostic; prints only timings.
+    #[test]
+    #[ignore = "captures the real screen; diagnostic"]
+    fn stage_timings_of_a_capture() {
+        assert!(crate::ensure_per_monitor_v2());
+        let monitor = crate::monitors().remove(0);
+        let _com = Mta::enter().unwrap();
+        let dev = create_device().unwrap();
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        for round in 0..8 {
+            let t0 = Instant::now();
+            let mut marks = Vec::new();
+            let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().unwrap();
+            // SAFETY: as in `grab`.
+            let item: GraphicsCaptureItem =
+                unsafe { interop.CreateForMonitor(monitor.handle.hmonitor()).unwrap() };
+            marks.push(("item", Instant::now()));
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &dev.winrt,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                1,
+                item.Size().unwrap(),
+            )
+            .unwrap();
+            marks.push(("pool", Instant::now()));
+            let (tx, rx) = mpsc::sync_channel(1);
+            pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
+                let _ = tx.try_send(());
+                Ok(())
+            }))
+            .unwrap();
+            let session = pool.CreateCaptureSession(&item).unwrap();
+            marks.push(("session", Instant::now()));
+            let _ = session.SetIsCursorCaptureEnabled(false);
+            marks.push(("no cursor", Instant::now()));
+            let _ = session.SetIsBorderRequired(false);
+            marks.push(("no border", Instant::now()));
+            session.StartCapture().unwrap();
+            marks.push(("start", Instant::now()));
+            let t1 = Instant::now();
+            let mut prev = t0;
+            let split: Vec<String> = marks
+                .iter()
+                .map(|(n, t)| {
+                    let d = ms(*t - prev);
+                    prev = *t;
+                    format!("{n} {d:.1}")
+                })
+                .collect();
+            eprintln!("  setup split: {}", split.join(" | "));
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let t2 = Instant::now();
+            let frame = pool.TryGetNextFrame().unwrap();
+            let access: IDirect3DDxgiInterfaceAccess = frame.Surface().unwrap().cast().unwrap();
+            // SAFETY: as in `grab`.
+            let texture: ID3D11Texture2D = unsafe { access.GetInterface().unwrap() };
+            read_texture(&dev, &texture).unwrap();
+            let t3 = Instant::now();
+            let _ = frame.Close();
+            let _ = session.Close();
+            let _ = pool.Close();
+            let t4 = Instant::now();
+            eprintln!(
+                "round {round}: setup {:>6.1} | wait for first frame {:>6.1} | copy off GPU {:>5.1} | close {:>4.1} ms",
+                ms(t1 - t0),
+                ms(t2 - t1),
+                ms(t3 - t2),
+                ms(t4 - t3)
+            );
+        }
+    }
+
     #[test]
     fn crop_keeps_pixels_and_screen_position() {
         // 4x3 frame at (-10, 5); pixel value = x + 10 * y in the blue channel.

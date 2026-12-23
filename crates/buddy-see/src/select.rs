@@ -22,6 +22,10 @@ pub struct Element {
     pub actions: Actions,
     pub value: Option<String>,
     pub checked: Option<bool>,
+    /// Read-only facts shown inside the control, such as a file row's
+    /// "Date modified: 12/23/2026 9:07 AM".
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<String>,
     /// Index of the source node in the UI tree.
     #[serde(skip)]
     pub node: usize,
@@ -39,7 +43,29 @@ const MIN_SIDE: i32 = 4;
 /// Two boxes this close are the same control drawn by nested wrappers.
 const SAME_BOX_TOLERANCE: i32 = 2;
 
+/// Controls whose value is the text they show. Others report something
+/// else as their value: Chromium gives a page and each link its URL.
+fn shows_its_value(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Edit | Role::Text | Role::ComboBox | Role::Spinner | Role::DataItem
+    )
+}
+
+/// A field that shows a value which can be read but not changed (a file's
+/// date in Explorer, a read-only box): information, not a place to type.
+fn is_read_only_field(n: &UiNode) -> bool {
+    n.read_only
+        && shows_its_value(n.role)
+        && !(n.actions.invoke || n.actions.toggle || n.actions.select || n.actions.expand)
+}
+
 fn actionable(n: &UiNode) -> bool {
+    // A read-only field joins the control it sits in, or the window's text,
+    // instead of being offered as a box to type into.
+    if is_read_only_field(n) {
+        return false;
+    }
     if matches!(
         n.role,
         Role::ScrollBar | Role::Thumb | Role::Window | Role::Pane | Role::TitleBar
@@ -110,6 +136,79 @@ fn is_ancestor(nodes: &[UiNode], ancestor: usize, mut of: usize) -> bool {
         of = p;
     }
     false
+}
+
+/// A read-only value as a person reads it: "Type: Text Document", or just the
+/// value when the label adds nothing.
+fn read_only_text(n: &UiNode) -> Option<String> {
+    if !is_read_only_field(n) || n.password || n.offscreen {
+        return None;
+    }
+    let value = n.value.as_deref()?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let label = n.name.trim();
+    Some(if label.is_empty() || label == value {
+        value.to_owned()
+    } else {
+        format!("{label}: {value}")
+    })
+}
+
+/// Most details kept for one control.
+const MAX_DETAILS: usize = 8;
+
+/// Fills each control's details from the read-only values inside it, except
+/// one that only repeats the control's name (a file row's "Name" cell).
+fn attach_details(nodes: &[UiNode], ends: &[usize], kept: &mut [Element]) {
+    for e in kept.iter_mut() {
+        for n in &nodes[e.node + 1..ends[e.node]] {
+            if n.value.as_deref().map(str::trim) == Some(e.name.trim()) {
+                continue;
+            }
+            if let Some(d) = read_only_text(n)
+                && !e.details.contains(&d)
+                && e.details.len() < MAX_DETAILS
+            {
+                e.details.push(d);
+            }
+        }
+    }
+}
+
+fn is_row(role: Role) -> bool {
+    matches!(role, Role::ListItem | Role::DataItem | Role::TreeItem)
+}
+
+/// Drops a field inside a row that only repeats the row's name, such as
+/// Explorer's Name cell, which reports itself editable because a file can be
+/// renamed in place: the row already stands for it, and two marks for one
+/// file would only confuse.
+fn drop_cells_repeating_their_row(nodes: &[UiNode], kept: &mut Vec<Element>) {
+    let repeats: Vec<bool> = kept
+        .iter()
+        .map(|cell| {
+            let Some(value) = cell
+                .value
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            else {
+                return false;
+            };
+            let plain_field = !(cell.actions.invoke || cell.actions.toggle || cell.actions.expand);
+            plain_field
+                && kept.iter().any(|row| {
+                    is_row(row.role)
+                        && row.node != cell.node
+                        && row.name.trim() == value
+                        && is_ancestor(nodes, row.node, cell.node)
+                })
+        })
+        .collect();
+    let mut flags = repeats.into_iter();
+    kept.retain(|_| !flags.next().unwrap_or(false));
 }
 
 /// Share of a container that kept controls inside it must cover before the
@@ -219,6 +318,7 @@ pub fn select(nodes: &[UiNode], visible: Rect, limit: usize) -> Selection {
             actions: n.actions,
             value: n.value.clone(),
             checked: n.checked,
+            details: Vec::new(),
             node: i,
         };
         // A wrapper and the control it wraps share one box: keep the inner one,
@@ -239,7 +339,9 @@ pub fn select(nodes: &[UiNode], visible: Rect, limit: usize) -> Selection {
         }
     }
 
+    drop_cells_repeating_their_row(nodes, &mut kept);
     drop_covered_containers(nodes, &mut kept);
+    attach_details(nodes, &ends, &mut kept);
 
     // Reading order: rows top to bottom (controls whose tops are within half a
     // typical row are one row), then left to right.
@@ -283,11 +385,26 @@ pub fn select_texts(
     limit: usize,
 ) -> (Vec<TextItem>, bool) {
     let mut out: Vec<TextItem> = Vec::new();
-    for n in nodes {
-        if !matches!(n.role, Role::Text | Role::Header) || n.offscreen {
+    for (i, n) in nodes.iter().enumerate() {
+        if n.offscreen {
             continue;
         }
-        let text = n.name.trim();
+        let owned;
+        let text = if matches!(n.role, Role::Text | Role::Header) {
+            n.name.trim()
+        } else if let Some(t) = read_only_text(n) {
+            // Read-only values inside a control are its details already.
+            if elements
+                .iter()
+                .any(|e| e.node == i || is_ancestor(nodes, e.node, i))
+            {
+                continue;
+            }
+            owned = t;
+            owned.as_str()
+        } else {
+            continue;
+        };
         if text.is_empty() {
             continue;
         }
@@ -336,6 +453,7 @@ mod tests {
             focused: false,
             actions: Actions::default(),
             value: None,
+            read_only: false,
             checked: None,
             parent,
             depth,
@@ -343,6 +461,206 @@ mod tests {
     }
 
     const SCREEN: Rect = Rect::new(0, 0, 1000, 800);
+
+    fn read_only_cell(name: &str, value: &str, rect: Rect, parent: u32, depth: u16) -> UiNode {
+        let mut n = node(Role::Edit, name, rect, Some(parent), depth);
+        n.actions.value = true;
+        n.read_only = true;
+        n.value = Some(value.into());
+        n
+    }
+
+    /// File Explorer's details view as UI Automation reports it: each file is a
+    /// list item whose columns are read-only edit cells.
+    fn explorer_rows() -> Vec<UiNode> {
+        let mut nodes = vec![
+            node(Role::Window, "Files", SCREEN, None, 0),
+            node(
+                Role::List,
+                "Items View",
+                Rect::new(0, 100, 900, 300),
+                Some(0),
+                1,
+            ),
+        ];
+        for (k, (file, kind)) in [
+            ("alpha report 2024", "Text Document"),
+            ("beta-budget", "CSV File"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let y = 110 + 28 * k as i32;
+            let row = nodes.len() as u32;
+            let mut item = node(Role::ListItem, file, Rect::new(10, y, 880, 24), Some(1), 2);
+            item.actions.invoke = true;
+            item.actions.select = true;
+            item.actions.value = true;
+            item.read_only = true;
+            item.value = Some((*file).into());
+            nodes.push(item);
+            nodes.push(read_only_cell(
+                "Name",
+                file,
+                Rect::new(30, y + 2, 240, 19),
+                row,
+                3,
+            ));
+            nodes.push(read_only_cell(
+                "Date modified",
+                "12/23/2026 9:07 AM",
+                Rect::new(270, y + 2, 150, 19),
+                row,
+                3,
+            ));
+            nodes.push(read_only_cell(
+                "Type",
+                kind,
+                Rect::new(420, y + 2, 120, 19),
+                row,
+                3,
+            ));
+            nodes.push(read_only_cell(
+                "Size",
+                "1 KB",
+                Rect::new(540, y + 2, 80, 19),
+                row,
+                3,
+            ));
+        }
+        nodes
+    }
+
+    #[test]
+    fn a_row_is_the_control_and_its_read_only_cells_are_its_details() {
+        let nodes = explorer_rows();
+        let s = select(&nodes, SCREEN, 100);
+        let got: Vec<_> = s
+            .elements
+            .iter()
+            .map(|e| (e.role, e.name.as_str(), e.details.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    Role::ListItem,
+                    "alpha report 2024",
+                    vec![
+                        "Date modified: 12/23/2026 9:07 AM".to_owned(),
+                        "Type: Text Document".to_owned(),
+                        "Size: 1 KB".to_owned()
+                    ]
+                ),
+                (
+                    Role::ListItem,
+                    "beta-budget",
+                    vec![
+                        "Date modified: 12/23/2026 9:07 AM".to_owned(),
+                        "Type: CSV File".to_owned(),
+                        "Size: 1 KB".to_owned()
+                    ]
+                ),
+            ]
+        );
+        // The cells are details, so they are not repeated as window text.
+        let (texts, _) = select_texts(&nodes, SCREEN, &s.elements, 100);
+        assert!(texts.is_empty(), "{texts:?}");
+    }
+
+    #[test]
+    fn an_editable_cell_repeating_its_row_folds_into_the_row() {
+        let mut nodes = explorer_rows();
+        // Explorer's Name cell reports itself editable (files can be renamed).
+        nodes[3].read_only = false;
+        let s = select(&nodes, SCREEN, 100);
+        let names: Vec<_> = s
+            .elements
+            .iter()
+            .map(|e| (e.role, e.name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (Role::ListItem, "alpha report 2024"),
+                (Role::ListItem, "beta-budget")
+            ]
+        );
+    }
+
+    #[test]
+    fn an_editable_cell_with_its_own_content_stays_a_control() {
+        let mut nodes = explorer_rows();
+        // A tags column you can type into.
+        nodes[5].read_only = false;
+        nodes[5].name = "Tags".into();
+        nodes[5].value = Some("draft".into());
+        let s = select(&nodes, SCREEN, 100);
+        assert!(
+            s.elements.iter().any(|e| e.role == Role::Edit
+                && e.name == "Tags"
+                && e.value.as_deref() == Some("draft")),
+            "{:?}",
+            s.elements
+        );
+    }
+
+    #[test]
+    fn a_page_or_link_url_value_is_not_window_text() {
+        // Chromium reports a page's and a link's URL as their read-only value.
+        let mut doc = node(Role::Document, "Shop", Rect::new(0, 0, 1000, 800), None, 0);
+        doc.actions.value = true;
+        doc.read_only = true;
+        doc.value = Some("https://shop.example/cart".into());
+        let mut link = node(
+            Role::Hyperlink,
+            "Open report",
+            Rect::new(100, 100, 90, 20),
+            Some(0),
+            1,
+        );
+        link.actions.invoke = true;
+        link.actions.value = true;
+        link.read_only = true;
+        link.value = Some("https://shop.example/report".into());
+        let nodes = vec![doc, link];
+        let s = select(&nodes, SCREEN, 100);
+        assert!(s.elements.iter().any(|e| e.name == "Open report"));
+        let (texts, _) = select_texts(&nodes, SCREEN, &s.elements, 100);
+        assert!(texts.is_empty(), "{texts:?}");
+    }
+
+    #[test]
+    fn a_read_only_field_on_its_own_is_window_text_not_a_control() {
+        let nodes = vec![
+            node(Role::Window, "Properties", SCREEN, None, 0),
+            read_only_cell(
+                "Location",
+                "C:\\Users\\Sam\\Documents",
+                Rect::new(100, 100, 300, 20),
+                0,
+                1,
+            ),
+            read_only_cell(
+                "",
+                "Read-only status text",
+                Rect::new(100, 140, 300, 20),
+                0,
+                1,
+            ),
+        ];
+        let s = select(&nodes, SCREEN, 100);
+        assert!(s.elements.is_empty(), "{:?}", s.elements);
+        let (texts, _) = select_texts(&nodes, SCREEN, &s.elements, 100);
+        let texts: Vec<_> = texts.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Location: C:\\Users\\Sam\\Documents",
+                "Read-only status text"
+            ]
+        );
+    }
 
     #[test]
     fn keeps_actionable_controls_in_reading_order() {
@@ -666,6 +984,7 @@ mod tests {
             actions: Actions::default(),
             value: None,
             checked: None,
+            details: Vec::new(),
             node: 0,
         }
     }
