@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 pub use crate::gesture::{Gesture, Target, TouchGesture};
 use crate::gesture::{ReadBack, Run};
 use buddy_core::{Chord, Point};
+use buddy_win::halt::Mark;
 use buddy_win::pointer::Step;
 use buddy_win::{ActError, Check, Frame, Handle, InputError, Method, Refusal, Verb};
 use serde::Serialize;
@@ -122,6 +123,13 @@ pub enum Outcome {
     /// part of the input may have gone in; `changes` says what is on screen.
     Interrupted {
         reason: String,
+        changes: Changes,
+    },
+    /// The person told Buddy to stop (the stop hotkey, the spoken stop word,
+    /// a stop from the voice model) while this action ran: it ended at its
+    /// next check, every held button and key let go. `changes` says what is
+    /// on screen; part of the action may have happened.
+    Stopped {
         changes: Changes,
     },
     Refused {
@@ -473,12 +481,13 @@ impl Eyes {
         id: u32,
         verb: Verb,
         expect: Option<Expect>,
+        halt: Mark,
     ) -> Report {
         let what = format!("{} {}", verb_name(&verb), target(before, Some(id)));
         logged(
             before,
             &what,
-            self.act_inner(before, id, verb, expect).await,
+            self.act_inner(before, id, verb, expect, halt).await,
         )
     }
 
@@ -488,6 +497,7 @@ impl Eyes {
         id: u32,
         verb: Verb,
         expect: Option<Expect>,
+        halt: Mark,
     ) -> Report {
         let (element, tree, app) = match preflight(before, Some(id)) {
             Ok((e, t, a)) => (e.expect("an id was given"), t, a),
@@ -497,8 +507,8 @@ impl Eyes {
             return r;
         }
         self.unpark_unless(before, true).await;
-        if let Err(r) = wait_for_still_hands().await {
-            return refused(r);
+        if let Err(r) = wait_for_still_hands(halt).await {
+            return *r;
         }
         let Some(tree) = tree else {
             return refused("that look has no readable controls".into());
@@ -518,7 +528,7 @@ impl Eyes {
         self.watch(
             before,
             &app,
-            (started, since),
+            (started, since, halt),
             act_ms,
             done.method,
             done.check,
@@ -537,6 +547,7 @@ impl Eyes {
         target: Option<u32>,
         text: &str,
         expect: Option<Expect>,
+        halt: Mark,
     ) -> Report {
         // The text itself is never logged: it may be private.
         let what = format!(
@@ -547,7 +558,7 @@ impl Eyes {
         logged(
             before,
             &what,
-            self.type_inner(before, target, text, expect).await,
+            self.type_inner(before, target, text, expect, halt).await,
         )
     }
 
@@ -557,6 +568,7 @@ impl Eyes {
         target: Option<u32>,
         text: &str,
         expect: Option<Expect>,
+        halt: Mark,
     ) -> Report {
         let (element, _, app) = match preflight(before, target) {
             Ok(x) => x,
@@ -577,9 +589,15 @@ impl Eyes {
             })
         });
         let text = text.to_owned();
-        self.keys(before, element, &app, expect, Method::Keyboard, move |w| {
-            buddy_win::input::type_text(w, &text)
-        })
+        self.keys(
+            before,
+            element,
+            &app,
+            expect,
+            Method::Keyboard,
+            halt,
+            move |w, h| buddy_win::input::type_text(w, &text, h),
+        )
         .await
     }
 
@@ -592,12 +610,13 @@ impl Eyes {
         target: Option<u32>,
         keys: &str,
         expect: Option<Expect>,
+        halt: Mark,
     ) -> Report {
         let what = format!("press {keys} in {}", self::target(before, target));
         logged(
             before,
             &what,
-            self.press_inner(before, target, keys, expect).await,
+            self.press_inner(before, target, keys, expect, halt).await,
         )
     }
 
@@ -607,6 +626,7 @@ impl Eyes {
         target: Option<u32>,
         keys: &str,
         expect: Option<Expect>,
+        halt: Mark,
     ) -> Report {
         let chord = match Chord::press(keys) {
             Ok(c) => c,
@@ -619,16 +639,28 @@ impl Eyes {
         if let Some(r) = hung(before).await {
             return r;
         }
-        self.keys(before, element, &app, expect, Method::Keyboard, move |w| {
-            buddy_win::input::press(w, chord)
-        })
+        self.keys(
+            before,
+            element,
+            &app,
+            expect,
+            Method::Keyboard,
+            halt,
+            move |w, h| buddy_win::input::press(w, chord, h),
+        )
         .await
     }
 
     /// Clicks the middle of control `id` with the left button. For controls
     /// that offer no UI Automation action: prefer `act`.
-    pub async fn click(&self, before: &Observation, id: u32, expect: Option<Expect>) -> Report {
-        self.pointer(before, Gesture::click(Target::Element(id)), expect)
+    pub async fn click(
+        &self,
+        before: &Observation,
+        id: u32,
+        expect: Option<Expect>,
+        halt: Mark,
+    ) -> Report {
+        self.pointer(before, Gesture::click(Target::Element(id)), expect, halt)
             .await
     }
 
@@ -639,8 +671,9 @@ impl Eyes {
         before: &Observation,
         at: Point,
         expect: Option<Expect>,
+        halt: Mark,
     ) -> Report {
-        self.pointer(before, Gesture::click(Target::Point(at)), expect)
+        self.pointer(before, Gesture::click(Target::Point(at)), expect, halt)
             .await
     }
 
@@ -653,12 +686,13 @@ impl Eyes {
         before: &Observation,
         gesture: Gesture,
         expect: Option<Expect>,
+        halt: Mark,
     ) -> Report {
         let what = gesture.describe(before);
         logged(
             before,
             &what,
-            self.pointer_inner(before, gesture, expect).await,
+            self.pointer_inner(before, gesture, expect, halt).await,
         )
     }
 
@@ -667,6 +701,7 @@ impl Eyes {
         before: &Observation,
         gesture: Gesture,
         expect: Option<Expect>,
+        halt: Mark,
     ) -> Report {
         let app = match preflight(before, None) {
             Ok((_, _, a)) => a,
@@ -696,16 +731,28 @@ impl Eyes {
         let mut r = match plan.run {
             Run::Mouse { steps, also, keep } => {
                 let parked = self.parked.clone();
-                self.keys(before, None, &app, expect, Method::Pointer, move |w| {
-                    mouse(&parked, w, &also, &steps, keep)
-                })
+                self.keys(
+                    before,
+                    None,
+                    &app,
+                    expect,
+                    Method::Pointer,
+                    halt,
+                    move |w, h| mouse(&parked, w, &also, &steps, keep, h),
+                )
                 .await
             }
             Run::Touch { frames } => {
                 self.release_pointer().await;
-                self.keys(before, None, &app, expect, Method::Touch, move |w| {
-                    buddy_win::touch::gesture(w, &[], &frames)
-                })
+                self.keys(
+                    before,
+                    None,
+                    &app,
+                    expect,
+                    Method::Touch,
+                    halt,
+                    move |w, h| buddy_win::touch::gesture(w, &[], &frames, h),
+                )
                 .await
             }
         };
@@ -771,6 +818,7 @@ impl Eyes {
         down: bool,
         phrase: &str,
         max: u32,
+        halt: Mark,
     ) -> Report {
         if mentions(before, phrase) {
             return Report {
@@ -795,15 +843,22 @@ impl Eyes {
         let (mut act_ms, mut settle_ms) = (0.0, 0.0);
         for n in 1..=max.max(1) {
             let now = last.as_ref().unwrap_or(before);
+            if halt.stopped() {
+                return stopped(changes(before, now), act_ms, settle_ms, last);
+            }
             let gesture = Gesture::Wheel {
                 at: Target::Point(point),
                 down: if down { 1 } else { -1 },
                 right: 0,
                 keys: buddy_core::Modifiers::NONE,
             };
-            let mut r = self
-                .pointer(now, gesture, Some(Expect::Appears(phrase.to_owned())))
-                .await;
+            let what = gesture.describe(now);
+            let mut r = logged(
+                now,
+                &what,
+                self.pointer_inner(now, gesture, Some(Expect::Appears(phrase.to_owned())), halt)
+                    .await,
+            );
             act_ms += r.act_ms;
             settle_ms += r.settle_ms;
             r.act_ms = act_ms;
@@ -816,7 +871,9 @@ impl Eyes {
                     };
                     return r;
                 }
-                Outcome::Interrupted { .. } | Outcome::Refused { .. } => return r,
+                Outcome::Interrupted { .. } | Outcome::Stopped { .. } | Outcome::Refused { .. } => {
+                    return r;
+                }
                 _ => {}
             }
             let Some(after) = r.after.take() else {
@@ -869,11 +926,15 @@ impl Eyes {
             .as_ref()
             .map(|a| changes(before, a))
             .unwrap_or_default();
-        Report {
-            outcome: Outcome::Interrupted {
+        let outcome = match e {
+            InputError::Stopped | InputError::StoppedTyping { .. } => Outcome::Stopped { changes },
+            e => Outcome::Interrupted {
                 reason: e.to_string(),
                 changes,
             },
+        };
+        Report {
+            outcome,
             method: Some(method),
             check: None,
             act_ms,
@@ -891,14 +952,15 @@ impl Eyes {
         app: &str,
         expect: Option<Expect>,
         method: Method,
-        send: impl FnOnce(Handle) -> Result<(), InputError> + Send + 'static,
+        halt: Mark,
+        send: impl FnOnce(Handle, Mark) -> Result<(), InputError> + Send + 'static,
     ) -> Report {
         let Some(window) = before.window.as_ref().map(|w| w.handle) else {
             return refused("no window is in front to type into".into());
         };
         self.unpark_unless(before, method == Method::Pointer).await;
-        if let Err(r) = wait_for_still_hands().await {
-            return refused(r);
+        if let Err(r) = wait_for_still_hands(halt).await {
+            return *r;
         }
         let started = Instant::now();
         let since = buddy_win::presence::now();
@@ -915,7 +977,7 @@ impl Eyes {
                 Err(e) => return refused(reason(e)),
             }
         }
-        let sent = tokio::task::spawn_blocking(move || send(window)).await;
+        let sent = tokio::task::spawn_blocking(move || send(window, halt)).await;
         let act_ms = ms(started.elapsed());
         match sent {
             Ok(Ok(())) => {}
@@ -926,7 +988,7 @@ impl Eyes {
         self.watch(
             before,
             app,
-            (started, since),
+            (started, since, halt),
             act_ms,
             method,
             Check::NoReadBack,
@@ -944,7 +1006,7 @@ impl Eyes {
         &self,
         before: &Observation,
         app: &str,
-        (started, since): (Instant, u64),
+        (started, since, halt): (Instant, u64, Mark),
         act_ms: f64,
         method: Method,
         check: Check,
@@ -966,6 +1028,11 @@ impl Eyes {
             let Ok(now) = self.look(no_ocr()).await else {
                 break;
             };
+            if halt.stopped() {
+                // Told to stop: no more waiting; report what is on screen.
+                after = Some(now);
+                break;
+            }
             if now.not_responding {
                 hung_look = Some(now);
                 quiet_from = Instant::now();
@@ -1010,7 +1077,9 @@ impl Eyes {
         };
         // Still hung decides first: whoever else used the PC, the action's
         // effect can't be known until the app answers.
-        let outcome = if hung_look.is_some() && !expect_met {
+        let outcome = if halt.stopped() {
+            Outcome::Stopped { changes }
+        } else if hung_look.is_some() && !expect_met {
             Outcome::StoppedResponding { changes }
         } else if buddy_win::presence::active_since(since) {
             Outcome::Interrupted {
@@ -1127,15 +1196,19 @@ fn mouse(
     also: &[Handle],
     steps: &[Step],
     keep: bool,
+    halt: Mark,
 ) -> Result<(), InputError> {
     let old = parked.lock().unwrap().take();
     let mut lease = match old {
-        Some(l) if l.window() == window && !l.person_moved() => l,
+        Some(mut l) if l.window() == window && !l.person_moved() => {
+            l.rearm(halt);
+            l
+        }
         other => {
             if let Some(l) = other {
                 let _ = l.end();
             }
-            buddy_win::pointer::Lease::begin(window, also)?
+            buddy_win::pointer::Lease::begin(window, also, halt)?
         }
     };
     lease.allow(also);
@@ -1183,27 +1256,37 @@ const STILL_FOR: Duration = Duration::from_millis(300);
 const STILL_WAIT: Duration = Duration::from_secs(5);
 
 /// Waits until the person has not touched the mouse or keyboard for
-/// `STILL_FOR`: Buddy never acts under their hands. Err: why it did not act.
-async fn wait_for_still_hands() -> Result<(), String> {
+/// `STILL_FOR`: Buddy never acts under their hands. Err: the report for not
+/// acting (refused, or stopped while waiting).
+async fn wait_for_still_hands(halt: Mark) -> Result<(), Box<Report>> {
     use buddy_win::presence;
-    presence::start()
-        .map_err(|e| format!("Buddy can't watch for your input, so it won't act: {e}"))?;
+    presence::start().map_err(|e| {
+        Box::new(refused(format!(
+            "Buddy can't watch for your input, so it won't act: {e}"
+        )))
+    })?;
     let until = Instant::now() + STILL_WAIT;
-    while presence::idle() < STILL_FOR {
+    loop {
+        // Checked first: a stop before anything was sent ends the action.
+        if halt.stopped() {
+            return Err(Box::new(stopped(Changes::default(), 0.0, 0.0, None)));
+        }
+        if presence::idle() >= STILL_FOR {
+            return Ok(());
+        }
         if Instant::now() >= until {
-            return Err(format!(
+            return Err(Box::new(refused(format!(
                 "you have been using the mouse or keyboard; Buddy waited {} s and did not act",
                 STILL_WAIT.as_secs()
-            ));
+            ))));
         }
         tokio::time::sleep(
             STILL_FOR
                 .saturating_sub(presence::idle())
-                .max(Duration::from_millis(20)),
+                .clamp(Duration::from_millis(5), Duration::from_millis(20)),
         )
         .await;
     }
-    Ok(())
 }
 
 /// What an action is done to, for the log: the control, or the window.
@@ -1237,6 +1320,7 @@ fn logged(before: &Observation, what: &str, r: Report) -> Report {
         Outcome::NoEffect { detail } => ("no effect", detail.as_str()),
         Outcome::Unexpected { wanted, .. } => ("unexpected", wanted.as_str()),
         Outcome::Interrupted { reason, .. } => ("interrupted", reason.as_str()),
+        Outcome::Stopped { .. } => ("stopped", "you told Buddy to stop"),
         Outcome::Refused { reason } => ("refused", reason.as_str()),
         Outcome::NeedsAdmin { window } => ("needs administrator", window.as_str()),
         Outcome::StoppedResponding { .. } => ("stopped responding", ""),
@@ -1259,6 +1343,23 @@ fn no_ocr() -> Options {
     Options {
         ocr: false,
         ..Options::default()
+    }
+}
+
+/// The report for an action a stop ended before or between its steps.
+pub(crate) fn stopped(
+    changes: Changes,
+    act_ms: f64,
+    settle_ms: f64,
+    after: Option<Observation>,
+) -> Report {
+    Report {
+        outcome: Outcome::Stopped { changes },
+        method: None,
+        check: None,
+        act_ms,
+        settle_ms,
+        after,
     }
 }
 

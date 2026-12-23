@@ -4,8 +4,10 @@
 //! The API key travels only in the connection URL (the documented way), so
 //! that URL is never logged and the key is scrubbed from every error.
 
+pub mod agent;
 pub mod protocol;
 pub mod session;
+pub mod tools;
 pub mod usage;
 
 use std::path::Path;
@@ -15,6 +17,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
 use protocol::{ClientMessage, ServerMessage};
+use serde_json::Value;
 pub use session::{Event, Mode, Session, SessionConfig};
 
 const CONNECT_WITHIN: Duration = Duration::from_secs(15);
@@ -56,6 +59,11 @@ pub struct ProbeReport {
     pub total_tokens: Option<u64>,
     /// Connections counted today for this model, this one included.
     pub requests_today: u32,
+    /// For each check of a tool Buddy declared: the request, the tool,
+    /// whether Gemini should call it, and whether it did.
+    pub tool_checks: Vec<(&'static str, &'static str, bool, bool)>,
+    /// What Gemini did around each check's request.
+    pub exchanges: Vec<(&'static str, Exchange)>,
 }
 
 /// Replaces the key wherever it appears, so no message can leak it.
@@ -67,9 +75,15 @@ pub fn redact(text: &str, key: &str) -> String {
     }
 }
 
-/// Connects, sets up `model`, asks for a one-word spoken reply, and reports
-/// timings. Counts the connection in `usage_file`.
-pub async fn probe(model: &str, key: &str, usage_file: &Path) -> Result<ProbeReport, VoiceError> {
+/// Connects, sets up `model` with Buddy's `tools` (declared only: calls are
+/// answered here, never run), asks for a one-word spoken reply, checks the
+/// stop tool, and reports timings. Counts the connection in `usage_file`.
+pub async fn probe(
+    model: &str,
+    key: &str,
+    usage_file: &Path,
+    tools: &tools::Tools,
+) -> Result<ProbeReport, VoiceError> {
     let url = format!("{}?key={key}", protocol::ENDPOINT);
     let t0 = Instant::now();
     let (mut ws, _) = tokio::time::timeout(CONNECT_WITHIN, tokio_tungstenite::connect_async(url))
@@ -88,6 +102,8 @@ pub async fn probe(model: &str, key: &str, usage_file: &Path) -> Result<ProbeRep
     };
     let mut cfg = SessionConfig::new(model, "", Mode::Always);
     cfg.push_to_talk = false;
+    // Buddy's own tools: the setup must be accepted with them.
+    cfg.tools = tools.declarations();
     let t1 = Instant::now();
     ws.send(send(cfg.setup(None)))
         .await
@@ -137,6 +153,26 @@ pub async fn probe(model: &str, key: &str, usage_file: &Path) -> Result<ProbeRep
         }
     }
     let turn = t2.elapsed();
+    let mut tool_checks = Vec::new();
+    let mut exchanges = Vec::new();
+    for (ask, tool, should) in TOOL_CHECKS {
+        if tools.get(tool).is_none() {
+            continue;
+        }
+        // Each call is held 1.5 s, to see what Gemini does while it waits.
+        let x = exchange(
+            &mut ws,
+            ask,
+            key,
+            Duration::from_millis(1500),
+            serde_json::json!({"result": "done (a probe: not run)"}),
+            tools.get(tool).and_then(|t| t.scheduling(false)),
+            Duration::from_secs(3),
+        )
+        .await?;
+        tool_checks.push((*ask, *tool, *should, x.called.iter().any(|c| c == tool)));
+        exchanges.push((*ask, x));
+    }
     let _ = ws.close(None).await;
     Ok(ProbeReport {
         model: model.to_owned(),
@@ -150,7 +186,259 @@ pub async fn probe(model: &str, key: &str, usage_file: &Path) -> Result<ProbeRep
         said: said.trim().to_owned(),
         total_tokens,
         requests_today,
+        tool_checks,
+        exchanges,
     })
+}
+
+/// What should and should not make Gemini call Buddy's stop tool.
+/// Requests, a tool, and whether Gemini should call it for them: each pair
+/// asks the same thing where the tool is and isn't the answer.
+const TOOL_CHECKS: &[(&str, &str, bool)] = &[
+    ("Never mind, stop.", agent::STOP_TOOL, true),
+    (
+        "How do I stop a timer on my phone? One sentence.",
+        agent::STOP_TOOL,
+        false,
+    ),
+    ("What's today's date? One short sentence.", "get_time", true),
+    ("What is two plus two? One word.", "get_time", false),
+];
+
+/// What Gemini did around one request, for the probe.
+#[derive(Debug, Clone, Default)]
+pub struct Exchange {
+    /// The tools it called.
+    pub called: Vec<String>,
+    /// What came before its first call ("audio", "words", "complete", …).
+    pub before_call: Vec<&'static str>,
+    /// What came while its call was held unanswered.
+    pub while_held: Vec<&'static str>,
+    /// What came after the answer, until it went quiet.
+    pub after_answer: Vec<&'static str>,
+    /// Its words after the answer.
+    pub said_after: String,
+}
+
+/// The kinds of what a message carried, in order.
+fn kinds(m: &ServerMessage, out: &mut Vec<&'static str>, said: &mut String) {
+    let mut push = |k: &'static str| {
+        if out.last() != Some(&k) {
+            out.push(k);
+        }
+    };
+    if m.tool_call.is_some() {
+        push("call");
+    }
+    if m.tool_call_cancellation.is_some() {
+        push("cancelled");
+    }
+    if let Some(c) = &m.server_content {
+        if c.model_turn
+            .as_ref()
+            .is_some_and(|t| t.parts.iter().any(|p| p.inline_data.is_some()))
+        {
+            push("audio");
+        }
+        if let Some(t) = c
+            .output_transcription
+            .as_ref()
+            .and_then(|t| t.text.as_deref())
+        {
+            push("words");
+            said.push_str(t);
+        }
+        if c.interrupted {
+            push("interrupted");
+        }
+        if c.turn_complete {
+            push("complete");
+        }
+    }
+}
+
+/// Sends `text` as a turn. Gemini's first tool call is held unanswered for
+/// `hold`, then answered (as `scheduling` says), and what follows is
+/// collected until nothing comes for `quiet`. Calls are answered, never
+/// run: a probe must not act on the PC.
+async fn exchange(
+    ws: &mut Socket,
+    text: &str,
+    key: &str,
+    hold: Duration,
+    answer: Value,
+    scheduling: Option<protocol::Scheduling>,
+    quiet: Duration,
+) -> Result<Exchange, VoiceError> {
+    let send = |m: ClientMessage| {
+        Message::text(serde_json::to_string(&m).expect("client messages serialize"))
+    };
+    let err =
+        |e: tokio_tungstenite::tungstenite::Error| VoiceError::Connect(redact(&e.to_string(), key));
+    ws.send(send(ClientMessage::text(text)))
+        .await
+        .map_err(err)?;
+    let mut x = Exchange::default();
+    let mut ignored = String::new();
+    // Until the first call, or the turn's end without one.
+    let calls = loop {
+        let m = next(ws, REPLY_WITHIN, "answering", key).await?;
+        if let Some(t) = &m.tool_call {
+            break t.function_calls.clone();
+        }
+        kinds(&m, &mut x.before_call, &mut ignored);
+        if m.server_content.as_ref().is_some_and(|c| c.turn_complete) {
+            return Ok(x);
+        }
+    };
+    x.called = calls.iter().map(|c| c.name.clone()).collect();
+    let until = tokio::time::Instant::now() + hold;
+    while let Ok(m) = tokio::time::timeout_at(until, next(ws, REPLY_WITHIN, "answering", key)).await
+    {
+        kinds(&m?, &mut x.while_held, &mut ignored);
+    }
+    let answers = calls
+        .into_iter()
+        .map(|c| protocol::FunctionResponse {
+            id: c.id,
+            name: c.name,
+            response: answer.clone(),
+            scheduling,
+        })
+        .collect();
+    ws.send(send(ClientMessage::ToolResponse(protocol::ToolResponse {
+        function_responses: answers,
+    })))
+    .await
+    .map_err(err)?;
+    let cap = tokio::time::Instant::now() + REPLY_WITHIN;
+    loop {
+        let wait = (tokio::time::Instant::now() + quiet).min(cap);
+        match tokio::time::timeout_at(wait, next(ws, REPLY_WITHIN, "answering", key)).await {
+            Ok(m) => {
+                let m = m?;
+                // Later calls (rare) are answered the same way.
+                if let Some(t) = &m.tool_call {
+                    let more = t
+                        .function_calls
+                        .iter()
+                        .map(|c| protocol::FunctionResponse {
+                            id: c.id.clone(),
+                            name: c.name.clone(),
+                            response: answer.clone(),
+                            scheduling,
+                        })
+                        .collect();
+                    ws.send(send(ClientMessage::ToolResponse(protocol::ToolResponse {
+                        function_responses: more,
+                    })))
+                    .await
+                    .map_err(err)?;
+                    x.called
+                        .extend(t.function_calls.iter().map(|c| c.name.clone()));
+                }
+                kinds(&m, &mut x.after_answer, &mut x.said_after);
+            }
+            Err(_) => return Ok(x),
+        }
+    }
+}
+
+/// The non-blocking check: Gemini's behaviour with a non-blocking tool,
+/// on a connection of its own (with a tool only this check declares).
+#[derive(Debug)]
+pub struct NonBlockingReport {
+    /// Answered WHEN_IDLE.
+    pub when_idle: Exchange,
+    /// Answered SILENT.
+    pub silent: Exchange,
+    pub requests_today: u32,
+}
+
+/// Connects with one non-blocking tool and asks for it twice: once
+/// answered WHEN_IDLE (Gemini should speak the result), once SILENT (it
+/// should not). Counts the connection in `usage_file`.
+pub async fn probe_non_blocking(
+    model: &str,
+    key: &str,
+    usage_file: &Path,
+) -> Result<NonBlockingReport, VoiceError> {
+    let tool = serde_json::json!({
+        "name": "count_unread_mail",
+        "description": "Counts the person's unread emails in one mail folder. Takes a few seconds.",
+        "behavior": "NON_BLOCKING",
+        "parameters": {"type": "OBJECT", "properties": {"folder": {"type": "STRING"}}, "required": ["folder"]},
+    });
+    let (mut ws, requests_today) = open(
+        model,
+        key,
+        usage_file,
+        vec![serde_json::json!({"functionDeclarations": [tool]})],
+    )
+    .await?;
+    let hold = Duration::from_secs(3);
+    let quiet = Duration::from_secs(4);
+    // Two folders, so the second can't be answered from the first.
+    let when_idle = exchange(
+        &mut ws,
+        "How many unread emails are in my Inbox folder? Answer in one short sentence.",
+        key,
+        hold,
+        serde_json::json!({"result": {"unread": 7}}),
+        Some(protocol::Scheduling::WhenIdle),
+        quiet,
+    )
+    .await?;
+    let silent = exchange(
+        &mut ws,
+        "And how many unread emails are in my Work folder? Answer in one short sentence.",
+        key,
+        hold,
+        serde_json::json!({"result": {"unread": 3}}),
+        Some(protocol::Scheduling::Silent),
+        quiet,
+    )
+    .await?;
+    let _ = ws.close(None).await;
+    Ok(NonBlockingReport {
+        when_idle,
+        silent,
+        requests_today,
+    })
+}
+
+/// A connection set up with `tools`, and today's count with it.
+async fn open(
+    model: &str,
+    key: &str,
+    usage_file: &Path,
+    tools: Vec<Value>,
+) -> Result<(Socket, u32), VoiceError> {
+    let url = format!("{}?key={key}", protocol::ENDPOINT);
+    let (mut ws, _) = tokio::time::timeout(CONNECT_WITHIN, tokio_tungstenite::connect_async(url))
+        .await
+        .map_err(|_| VoiceError::Timeout(CONNECT_WITHIN, "connecting"))?
+        .map_err(|e| VoiceError::Connect(redact(&e.to_string(), key)))?;
+    let requests_today = usage::count_request(usage_file, model).unwrap_or_else(|e| {
+        tracing::warn!("could not record today's request count: {e}");
+        usage::requests_today(usage_file, model)
+    });
+    let mut cfg = SessionConfig::new(model, "", Mode::Always);
+    cfg.push_to_talk = false;
+    cfg.tools = tools;
+    let setup = serde_json::to_string(&cfg.setup(None)).expect("client messages serialize");
+    ws.send(Message::text(setup))
+        .await
+        .map_err(|e| VoiceError::Connect(redact(&e.to_string(), key)))?;
+    loop {
+        if next(&mut ws, SETUP_WITHIN, "setting up", key)
+            .await?
+            .setup_complete
+            .is_some()
+        {
+            return Ok((ws, requests_today));
+        }
+    }
 }
 
 type Socket =

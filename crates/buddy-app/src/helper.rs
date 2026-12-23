@@ -8,9 +8,18 @@ use std::process::ExitCode;
 use buddy_see::Eyes;
 use buddy_see::remote::{self, Limits};
 
-pub fn run(pipe: &str, parent: u32, only: Option<u32>, private: &[String]) -> ExitCode {
+pub fn run(pipe: &str, parent: u32, only: Option<u32>, halt: &str, private: &[String]) -> ExitCode {
     if !pipe.starts_with(r"\\.\pipe\buddy-hands-") {
         tracing::error!("hands: {pipe:?} is not a Buddy pipe");
+        return ExitCode::FAILURE;
+    }
+    // A copy that can't be stopped must not act.
+    if !halt.starts_with(r"Local\buddy-halt-") {
+        tracing::error!("hands: {halt:?} is not a Buddy stop line");
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = buddy_win::halt::follow(halt) {
+        tracing::error!("hands: can't follow Buddy's stop line: {e}");
         return ExitCode::FAILURE;
     }
     if !buddy_win::per_monitor_v2() {
@@ -98,10 +107,23 @@ pub fn relay() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-        let stdin = std::io::stdin();
+        // Lines are read on their own thread, so a stop ("halt") is raised
+        // at once, even while an action is in flight; the rest are relayed
+        // in order.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                if line.trim() == "halt" {
+                    // Tests: a stop raised in Buddy, as the stop key does.
+                    buddy_win::halt::raise();
+                } else if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
         let mut out = std::io::stdout();
-        for line in stdin.lock().lines() {
-            let Ok(line) = line else { break };
+        while let Some(line) = rx.recv().await {
             let req: Request = match serde_json::from_str(&line) {
                 Ok(r) => r,
                 Err(e) => {
@@ -211,6 +233,8 @@ pub fn admin_check(close: bool) -> ExitCode {
             }
         };
         let result = async {
+            // One task: a stop from here on ends it.
+            let task = buddy_win::halt::Mark::now();
             // The copy brings the approved window forward itself.
             remote.front(window.handle).await?;
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -232,7 +256,7 @@ pub fn admin_check(close: bool) -> ExitCode {
                 o.elements.len()
             );
             if close {
-                let r = remote.press_keys(&o, None, "Alt+F4", None).await?;
+                let r = remote.press_keys(&o, None, "Alt+F4", None, task).await?;
                 tokio::time::sleep(Duration::from_millis(1000)).await;
                 let gone = buddy_win::foreground_window().is_none_or(|w| w.handle != window.handle);
                 println!(

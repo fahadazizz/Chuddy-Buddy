@@ -108,11 +108,30 @@ async fn an_elevated_window_is_reported_up_front() {
     let refusals = [
         (
             "press",
-            eyes.act(&obs, 1, buddy_win::Verb::Press, None).await,
+            eyes.act(
+                &obs,
+                1,
+                buddy_win::Verb::Press,
+                None,
+                buddy_win::halt::Mark::now(),
+            )
+            .await,
         ),
-        ("keys", eyes.press_keys(&obs, None, "Escape", None).await),
-        ("type", eyes.type_text(&obs, None, "x", None).await),
-        ("click", eyes.click_at(&obs, center, None).await),
+        (
+            "keys",
+            eyes.press_keys(&obs, None, "Escape", None, buddy_win::halt::Mark::now())
+                .await,
+        ),
+        (
+            "type",
+            eyes.type_text(&obs, None, "x", None, buddy_win::halt::Mark::now())
+                .await,
+        ),
+        (
+            "click",
+            eyes.click_at(&obs, center, None, buddy_win::halt::Mark::now())
+                .await,
+        ),
     ];
 
     // With it in front, Buddy can't switch to another window: it must say

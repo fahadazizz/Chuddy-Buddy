@@ -27,6 +27,9 @@ level = "info"
 private = []
 
 [voice]
+# Talk to Buddy. Off: `buddy run` works without voice (the stop key still
+# works). Voice also needs a Gemini key: `buddy key set gemini`.
+enabled = true
 # The Gemini Live model. gemini-4-live has no daily request limit on the free
 # tier; gemini-live-1 allows 20 connections a day there. `buddy voice probe`
 # checks that the model answers.
@@ -51,6 +54,19 @@ talk_hold_ms = 300
 # speech lost, "Rust" heard as "Russia"); "speech" and "unprocessed" lost
 # nothing. `buddy voice mic-compare --gemini` measures them on your mic.
 mic_processing = "speech"
+# Say a stop phrase alone to stop Buddy (its voice and anything it is doing),
+# heard offline by Windows' own speech engine: for when your hands are away
+# from the keyboard and mouse (with them on it, any key or mouse movement
+# already stops Buddy's hands at once, and the talk key silences its voice).
+# Ignored while you hold the talk key, and when it is only Buddy's own voice
+# coming back from the speakers. Measured: a stop lands about 0.6 s after
+# you finish the word; on, Buddy uses about 100 MB instead of about 20 MB.
+stop_word = false
+stop_phrases = ["stop", "buddy stop", "cancel"]
+# Keep a transcript: what you and Buddy said in every turn, the tools Buddy
+# used and every stop, as JSON lines, one file a day, in
+# %LOCALAPPDATA%\Buddy\transcripts. It stays on this PC.
+transcripts = true
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -65,6 +81,8 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Voice {
+    /// Off: `buddy run` works without voice.
+    pub enabled: bool,
     /// A Gemini Live model ID, without the "models/" prefix.
     #[serde(deserialize_with = "model_id")]
     pub model: String,
@@ -77,6 +95,39 @@ pub struct Voice {
     #[serde(deserialize_with = "talk_hold")]
     pub talk_hold_ms: u32,
     pub mic_processing: MicProcessing,
+    /// Listen offline for a spoken stop phrase (Windows' own speech engine).
+    pub stop_word: bool,
+    /// Write both sides of every turn, tool calls and stops to local JSON
+    /// lines.
+    pub transcripts: bool,
+    /// What counts as stop: 1 to 4 words each.
+    #[serde(deserialize_with = "stop_phrases")]
+    pub stop_phrases: Vec<String>,
+}
+
+fn stop_phrases<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    use serde::de::Error;
+    let list = Vec::<String>::deserialize(d)?;
+    if list.is_empty() {
+        return Err(D::Error::custom(
+            "stop_phrases is empty: give at least one, or set stop_word = false",
+        ));
+    }
+    list.into_iter()
+        .map(|p| {
+            let words: Vec<&str> = p.split_whitespace().collect();
+            let plain = words
+                .iter()
+                .all(|w| w.chars().all(|c| c.is_alphabetic() || c == '\''));
+            if (1..=4).contains(&words.len()) && plain {
+                Ok(words.join(" ").to_lowercase())
+            } else {
+                Err(D::Error::custom(format!(
+                    "stop phrase {p:?}: use 1 to 4 plain words"
+                )))
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,12 +168,16 @@ pub enum Connection {
 impl Default for Voice {
     fn default() -> Self {
         Self {
+            enabled: true,
             model: "gemini-4-live".into(),
             connection: Connection::OnDemand,
             keep_open_seconds: 90,
             talk_key: TalkKey::RightCtrl,
             talk_hold_ms: 300,
             mic_processing: MicProcessing::Speech,
+            stop_word: false,
+            transcripts: true,
+            stop_phrases: vec!["stop".into(), "buddy stop".into(), "cancel".into()],
         }
     }
 }
@@ -293,6 +348,33 @@ mod tests {
         let c = parse("[voice]\nmic_processing = \"unprocessed\"\n").unwrap();
         assert_eq!(c.voice.mic_processing, MicProcessing::Unprocessed);
         assert_eq!(c.voice.model, "gemini-4-live");
+        assert!(c.voice.enabled);
+        assert!(!parse("[voice]\nenabled = false\n").unwrap().voice.enabled);
+        assert!(!c.voice.stop_word, "off unless asked for");
+        assert!(c.voice.transcripts);
+        assert!(
+            !parse("[voice]\ntranscripts = false\n")
+                .unwrap()
+                .voice
+                .transcripts
+        );
+        assert!(
+            parse("[voice]\nstop_word = true\n")
+                .unwrap()
+                .voice
+                .stop_word
+        );
+        let c = parse("[voice]\nstop_phrases = [\"Hold  On\", \"halt\"]\n").unwrap();
+        assert_eq!(c.voice.stop_phrases, ["hold on", "halt"]);
+        for bad in [
+            "[]",
+            "[\"\"]",
+            "[\"stop!\"]",
+            "[\"one two three four five\"]",
+        ] {
+            let e = parse(&format!("[voice]\nstop_phrases = {bad}\n")).unwrap_err();
+            assert!(e.to_string().contains("stop"), "{bad}: {e}");
+        }
     }
 
     #[test]

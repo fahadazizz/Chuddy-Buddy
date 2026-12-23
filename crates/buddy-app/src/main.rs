@@ -6,6 +6,7 @@ mod helper;
 mod logging;
 mod see;
 mod talk;
+mod transcript;
 mod voice;
 mod watch;
 
@@ -89,6 +90,10 @@ enum Command {
         /// The administrator app (process id) the person approved.
         #[arg(long)]
         only: Option<u32>,
+        /// Buddy's stop line: every stop Buddy raises ends the copy's
+        /// action too.
+        #[arg(long)]
+        halt: String,
     },
     /// Tests: Buddy's side of that pipe, with the copy as a normal program;
     /// requests on stdin, answers on stdout.
@@ -128,6 +133,10 @@ enum VoiceAction {
         /// Also play the reply on the speaker (checked on Windows' output).
         #[arg(long)]
         play: bool,
+        /// Also check Gemini with a non-blocking tool, on a second
+        /// connection (a probe-only tool; nothing is run).
+        #[arg(long)]
+        non_blocking: bool,
     },
     /// Check the microphone: stay quiet, then speak; hear back what Buddy heard.
     MicTest,
@@ -218,7 +227,12 @@ fn main() -> ExitCode {
                 Err(e) => fail(exit::OTHER, &format!("{e:#}")),
             }
         }
-        Command::Hands { pipe, parent, only } => {
+        Command::Hands {
+            pipe,
+            parent,
+            only,
+            halt,
+        } => {
             let config = match Config::load(&config_path) {
                 Ok(c) => c,
                 Err(ConfigError::NotFound(_)) => Config::default(),
@@ -235,7 +249,7 @@ fn main() -> ExitCode {
                 Ok(l) => l,
                 Err(e) => return fail(exit::OTHER, &format!("{e:#}")),
             };
-            helper::run(&pipe, parent, only, &config.privacy.private)
+            helper::run(&pipe, parent, only, &halt, &config.privacy.private)
         }
         Command::HandsRelay => helper::relay(),
         Command::Key { action } => match action {
@@ -264,7 +278,9 @@ fn main() -> ExitCode {
             let voice = config.voice;
             match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
                 Ok(usage) => match action {
-                    VoiceAction::Probe { play } => voice::probe(&voice.model, &usage, play),
+                    VoiceAction::Probe { play, non_blocking } => {
+                        voice::probe(&voice.model, &usage, play, non_blocking)
+                    }
                     VoiceAction::MicTest => voice::mic_test(),
                     VoiceAction::MicCompare { gemini } => voice::mic_compare(
                         gemini.then_some((voice.model.as_str(), usage.as_path())),
@@ -298,7 +314,9 @@ fn main() -> ExitCode {
                             Err(e) => return fail(exit::OTHER, &e),
                         };
                         match voice::stored_key() {
-                            Some(key) => talk::talk(&voice, key.expose(), &usage),
+                            Some(key) => {
+                                talk::talk(&voice, key.expose(), &usage, transcripts(&voice))
+                            }
                             None => ExitCode::FAILURE,
                         }
                     }
@@ -388,6 +406,9 @@ fn run(config_path: &Path, log_dir: &Path, simulate_load: bool) -> ExitCode {
     };
 
     let supervisor = Arc::new(Supervisor::new());
+    // Every stop ends what the hands are doing, here and in an administrator
+    // copy, releasing whatever they hold.
+    supervisor.on_stop("hands", |_| buddy_win::halt::raise());
     let sup = supervisor.clone();
     let hotkey = match HotkeyThread::spawn(config.hotkeys.stop, move |press| {
         // Cancel first; everything else is reporting.
@@ -396,6 +417,7 @@ fn run(config_path: &Path, log_dir: &Path, simulate_load: bool) -> ExitCode {
             generation = stop.generation,
             queued_ms = press.queued.as_millis(),
             cancel_us = stop.at.duration_since(press.received).as_micros(),
+            listeners_us = stop.took.as_micros(),
             "stop"
         );
     }) {
@@ -431,6 +453,7 @@ fn run(config_path: &Path, log_dir: &Path, simulate_load: bool) -> ExitCode {
         if simulate_load {
             tokio::spawn(dummy_task(supervisor.clone()));
         }
+        let voice = start_voice(&config, &supervisor);
         // Our own settings folder. With it in place, a buddy.toml created
         // later (e.g. by `buddy init-config`) is picked up without a restart.
         if let Some(dir) = config_path.parent()
@@ -464,6 +487,9 @@ fn run(config_path: &Path, log_dir: &Path, simulate_load: bool) -> ExitCode {
         let why = shutdown_signal().await;
         tracing::info!("{why}; stopping");
         supervisor.stop(StopReason::Shutdown);
+        if let Some(v) = voice {
+            v.quit().await;
+        }
         tracing::info!("Buddy stopped");
     });
     burning.store(true, Ordering::Relaxed);
@@ -473,6 +499,57 @@ fn run(config_path: &Path, log_dir: &Path, simulate_load: bool) -> ExitCode {
     // Dropping the runtime ends the watcher task, which releases the hotkey.
     runtime.shutdown_timeout(std::time::Duration::from_secs(2));
     ExitCode::SUCCESS
+}
+
+/// Where transcripts go, if they are on (and the folder can be named).
+fn transcripts(voice: &buddy_core::config::Voice) -> Option<PathBuf> {
+    if !voice.transcripts {
+        return None;
+    }
+    known_folder("LOCALAPPDATA", &["Buddy", "transcripts"])
+        .inspect_err(|e| tracing::warn!("no transcript: {e}"))
+        .ok()
+}
+
+/// Buddy's voice, if it can have one; otherwise says why it runs without.
+fn start_voice(config: &Config, supervisor: &Arc<Supervisor>) -> Option<talk::Running> {
+    if !config.voice.enabled {
+        tracing::info!("voice is off ([voice] enabled = false); the stop key still works");
+        return None;
+    }
+    let key = match buddy_win::secret::load("gemini") {
+        Ok(Some(k)) => k,
+        Ok(None) => {
+            tracing::warn!(
+                "no voice: no Gemini key is stored. Add one with `buddy key set gemini`, then restart Buddy"
+            );
+            return None;
+        }
+        Err(e) => {
+            tracing::error!("no voice: can't read the Gemini key: {e}");
+            return None;
+        }
+    };
+    let usage = match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!("no voice: {e}");
+            return None;
+        }
+    };
+    match talk::start(
+        &config.voice,
+        key.expose(),
+        &usage,
+        transcripts(&config.voice),
+        Some(supervisor.clone()),
+    ) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::error!("no voice: {e}");
+            None
+        }
+    }
 }
 
 /// Resolves when Buddy should exit: Ctrl+C or Ctrl+Break in the console, the
@@ -520,6 +597,9 @@ fn apply(
     if applied.log.level != current.log.level {
         logging.set_level(applied.log.level);
         tracing::info!(level = applied.log.level.as_str(), "log level changed");
+    }
+    if applied.voice != current.voice {
+        tracing::warn!("[voice] changes take effect when Buddy starts again");
     }
     tracing::info!("settings reloaded");
     applied

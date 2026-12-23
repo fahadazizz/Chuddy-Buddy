@@ -77,6 +77,7 @@ async fn calculator_adds_through_buddys_hands() {
                 find(&obs, button),
                 Verb::Press,
                 Some(Expect::Appears(shows.into())),
+                buddy_win::halt::Mark::now(),
             )
             .await;
         show(button, &r);
@@ -99,6 +100,7 @@ async fn calculator_adds_through_buddys_hands() {
             &obs,
             find(&obs, "Five"),
             Some(Expect::Appears("Display is 5".into())),
+            buddy_win::halt::Mark::now(),
         )
         .await;
     show("click Five", &r);
@@ -131,13 +133,19 @@ async fn calculator_adds_through_buddys_hands() {
         })
     };
     let obs = eyes.look(look_options()).await.unwrap();
-    let r = eyes.press_keys(&obs, None, "Escape", None).await;
+    let r = eyes
+        .press_keys(&obs, None, "Escape", None, buddy_win::halt::Mark::now())
+        .await;
     show("press Escape while the person is busy", &r);
     if !matches!(&r.outcome, Outcome::Refused { reason } if reason.contains("using the mouse")) {
         failures.push(format!("did not yield to the person: {:?}", r.outcome));
     }
     // The person starts while Buddy is typing: Buddy stops at once.
-    let typed = buddy_win::input::type_text(buddy_win::Handle(w.hwnd), &"1".repeat(400));
+    let typed = buddy_win::input::type_text(
+        buddy_win::Handle(w.hwnd),
+        &"1".repeat(400),
+        buddy_win::halt::Mark::now(),
+    );
     eprintln!("  typing while the person is busy: {typed:?}");
     if !matches!(typed, Err(buddy_win::InputError::PersonActive { .. })) {
         failures.push(format!("typing did not stop for the person: {typed:?}"));
@@ -146,7 +154,9 @@ async fn calculator_adds_through_buddys_hands() {
     hand.join().unwrap();
     tokio::time::sleep(Duration::from_millis(400)).await;
     let obs = eyes.look(look_options()).await.unwrap();
-    let _ = eyes.press_keys(&obs, None, "Escape", None).await;
+    let _ = eyes
+        .press_keys(&obs, None, "Escape", None, buddy_win::halt::Mark::now())
+        .await;
 
     // The keyboard, as a person types into Calculator.
     let obs = eyes.look(look_options()).await.unwrap();
@@ -156,6 +166,7 @@ async fn calculator_adds_through_buddys_hands() {
             None,
             "12+30=",
             Some(Expect::Appears("Display is 42".into())),
+            buddy_win::halt::Mark::now(),
         )
         .await;
     show("type 12+30=", &r);
@@ -169,6 +180,7 @@ async fn calculator_adds_through_buddys_hands() {
             None,
             "Escape",
             Some(Expect::Appears("Display is 0".into())),
+            buddy_win::halt::Mark::now(),
         )
         .await;
     show("press Escape", &r);
@@ -211,7 +223,9 @@ async fn explorer_selects_and_renames_a_file_through_buddys_hands() {
             .map(|e| (e.id, e.name.clone()))
     };
     let (id, shown) = row(&obs).expect("the file is listed");
-    let r = eyes.act(&obs, id, Verb::Select, None).await;
+    let r = eyes
+        .act(&obs, id, Verb::Select, None, buddy_win::halt::Mark::now())
+        .await;
     show("select the file", &r);
     if !matches!(r.outcome, Outcome::Verified { .. }) {
         failures.push(format!("select: {:?}", r.outcome));
@@ -233,6 +247,7 @@ async fn explorer_selects_and_renames_a_file_through_buddys_hands() {
             id,
             Verb::SetText(new.into()),
             Some(Expect::Appears("beta-renamed".into())),
+            buddy_win::halt::Mark::now(),
         )
         .await;
     show("rename", &r);
@@ -252,17 +267,39 @@ async fn explorer_selects_and_renames_a_file_through_buddys_hands() {
         .find(|e| e.name == "gamma notes.md" || e.name == "gamma notes")
         .map(|e| e.id)
         .expect("gamma is listed");
-    let r = eyes.act(&obs, gamma, Verb::Select, None).await;
+    let r = eyes
+        .act(
+            &obs,
+            gamma,
+            Verb::Select,
+            None,
+            buddy_win::halt::Mark::now(),
+        )
+        .await;
     show("select gamma", &r);
     let obs = eyes.look(look_options()).await.unwrap();
     let r = eyes
-        .press_keys(&obs, Some(gamma_id(&obs)), "F2", None)
+        .press_keys(
+            &obs,
+            Some(gamma_id(&obs)),
+            "F2",
+            None,
+            buddy_win::halt::Mark::now(),
+        )
         .await;
     show("press F2", &r);
     let obs = eyes.look(look_options()).await.unwrap();
     // F2 selects the name (without the extension) in an edit box: typing
     // replaces it.
-    let r = eyes.type_text(&obs, None, "gamma typed", None).await;
+    let r = eyes
+        .type_text(
+            &obs,
+            None,
+            "gamma typed",
+            None,
+            buddy_win::halt::Mark::now(),
+        )
+        .await;
     show("type the new name", &r);
     let obs = eyes.look(look_options()).await.unwrap();
     let r = eyes
@@ -273,6 +310,7 @@ async fn explorer_selects_and_renames_a_file_through_buddys_hands() {
             // "gamma typed" is already on screen in the edit box: the old
             // name leaving the list is the change Enter makes.
             Some(Expect::Disappears("gamma notes".into())),
+            buddy_win::halt::Mark::now(),
         )
         .await;
     show("press Enter", &r);
@@ -362,6 +400,7 @@ async fn brave_form_through_buddys_hands() {
             find(&obs, "Express shipping"),
             Verb::SetChecked(true),
             None,
+            buddy_win::halt::Mark::now(),
         )
         .await;
     check("check Express shipping", &r, verified(&r));
@@ -373,12 +412,19 @@ async fn brave_form_through_buddys_hands() {
             find(&obs, "Search"),
             Verb::SetText("wireless mouse".into()),
             None,
+            buddy_win::halt::Mark::now(),
         )
         .await;
     check("type into Search", &r, verified(&r));
     let obs = eyes.look(look_options()).await.unwrap();
     let r = eyes
-        .type_text(&obs, Some(find(&obs, "Search")), " pad", None)
+        .type_text(
+            &obs,
+            Some(find(&obs, "Search")),
+            " pad",
+            None,
+            buddy_win::halt::Mark::now(),
+        )
         .await;
     check("keyboard into Search", &r, verified(&r));
 
@@ -390,13 +436,20 @@ async fn brave_form_through_buddys_hands() {
             find(&before_save, "Save draft"),
             Verb::Press,
             Some(Expect::Appears("Draft saved".into())),
+            buddy_win::halt::Mark::now(),
         )
         .await;
     check("press Save draft", &r, verified(&r));
     // Acting on the look from before the change must be refused: "Send" is
     // now "Resend" (or that look is too old to act on).
     let r = eyes
-        .act(&before_save, find(&before_save, "Send"), Verb::Press, None)
+        .act(
+            &before_save,
+            find(&before_save, "Send"),
+            Verb::Press,
+            None,
+            buddy_win::halt::Mark::now(),
+        )
         .await;
     check(
         "press Send from an outdated look",
@@ -406,7 +459,15 @@ async fn brave_form_through_buddys_hands() {
 
     // Choose from a drop-down: open it, then select the option.
     let obs = eyes.look(look_options()).await.unwrap();
-    let r = eyes.act(&obs, find(&obs, "City"), Verb::Expand, None).await;
+    let r = eyes
+        .act(
+            &obs,
+            find(&obs, "City"),
+            Verb::Expand,
+            None,
+            buddy_win::halt::Mark::now(),
+        )
+        .await;
     check("open City", &r, verified(&r));
     let obs = eyes.look(look_options()).await.unwrap();
     let r = eyes
@@ -418,6 +479,7 @@ async fn brave_form_through_buddys_hands() {
                 of: "City".into(),
                 is: "Lahore".into(),
             }),
+            buddy_win::halt::Mark::now(),
         )
         .await;
     check("choose Lahore", &r, verified(&r));
@@ -425,11 +487,23 @@ async fn brave_form_through_buddys_hands() {
     // Refusals: Buddy must not act, and must say why.
     let obs = eyes.look(look_options()).await.unwrap();
     let r = eyes
-        .act(&obs, find(&obs, "Submit order"), Verb::Press, None)
+        .act(
+            &obs,
+            find(&obs, "Submit order"),
+            Verb::Press,
+            None,
+            buddy_win::halt::Mark::now(),
+        )
         .await;
     check("press disabled Submit order", &r, refused(&r, "disabled"));
     let r = eyes
-        .act(&obs, find(&obs, "PIN"), Verb::SetText("0000".into()), None)
+        .act(
+            &obs,
+            find(&obs, "PIN"),
+            Verb::SetText("0000".into()),
+            None,
+            buddy_win::halt::Mark::now(),
+        )
         .await;
     check("type into the PIN", &r, refused(&r, "password"));
 
@@ -441,6 +515,7 @@ async fn brave_form_through_buddys_hands() {
             find(&obs, "Open report"),
             Verb::Press,
             Some(Expect::Window("Buddy report".into())),
+            buddy_win::halt::Mark::now(),
         )
         .await;
     check("follow Open report", &r, verified(&r));

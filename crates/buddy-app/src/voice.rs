@@ -112,12 +112,23 @@ fn key_and_runtime() -> Option<(secret::Secret, tokio::runtime::Runtime)> {
     }
 }
 
-pub fn probe(model: &str, usage_file: &Path, play: bool) -> ExitCode {
+/// "audio → words → complete".
+fn seq(k: &[&str]) -> String {
+    if k.is_empty() {
+        "nothing".into()
+    } else {
+        k.join(" → ")
+    }
+}
+
+pub fn probe(model: &str, usage_file: &Path, play: bool, non_blocking: bool) -> ExitCode {
     let Some((key, rt)) = key_and_runtime() else {
         return ExitCode::FAILURE;
     };
-    println!("Probing {model} (one connection, one short spoken reply)...");
-    match rt.block_on(buddy_voice::probe(model, key.expose(), usage_file)) {
+    println!("Probing {model} (one connection: a short spoken reply, then four tool checks)...");
+    // Buddy's own tools, declared; the probe answers calls itself and runs none.
+    let tools = crate::talk::tools(|| {});
+    match rt.block_on(buddy_voice::probe(model, key.expose(), usage_file, &tools)) {
         Ok(r) => {
             let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
             println!("  model            {}", r.model);
@@ -145,11 +156,75 @@ pub fn probe(model: &str, usage_file: &Path, play: bool) -> ExitCode {
                 return ExitCode::FAILURE;
             }
             println!("  audio format     {}", r.audio_mime);
+            let mut wrong = 0;
+            for (ask, tool, should, did) in &r.tool_checks {
+                let verdict = match (should, did) {
+                    (true, true) => "called it (right)",
+                    (false, false) => "did not call it (right)",
+                    (true, false) => "did NOT call it (wrong)",
+                    (false, true) => "called it (WRONG)",
+                };
+                if should != did {
+                    wrong += 1;
+                }
+                println!("  tool {tool:<11} {ask:?}: {verdict}");
+            }
+            println!("  around each call (held 1.5 s before answering):");
+            for (ask, x) in &r.exchanges {
+                if x.called.is_empty() {
+                    continue;
+                }
+                println!(
+                    "    {ask:?}\n      before the call: {}\n      while held:      {}\n      after answer:    {}{}",
+                    seq(&x.before_call),
+                    seq(&x.while_held),
+                    seq(&x.after_answer),
+                    if x.said_after.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({:?})", x.said_after.trim())
+                    }
+                );
+            }
+            if non_blocking {
+                println!("Non-blocking check (a second connection, a probe-only tool)...");
+                match rt.block_on(buddy_voice::probe_non_blocking(
+                    model,
+                    key.expose(),
+                    usage_file,
+                )) {
+                    Ok(nb) => {
+                        println!("  connections today: {}", nb.requests_today);
+                        for (how, x) in [("WHEN_IDLE", &nb.when_idle), ("SILENT", &nb.silent)] {
+                            println!(
+                                "  answered {how}: called {:?}\n      before the call: {}\n      while held 3 s:  {}\n      after answer:    {}{}",
+                                x.called,
+                                seq(&x.before_call),
+                                seq(&x.while_held),
+                                seq(&x.after_answer),
+                                if x.said_after.trim().is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" ({:?})", x.said_after.trim())
+                                }
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("buddy: non-blocking check: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             if !r.audio_mime.contains("rate=24000") {
                 eprintln!(
                     "buddy: Gemini labelled its audio {:?}; Buddy plays 24 kHz",
                     r.audio_mime
                 );
+                return ExitCode::FAILURE;
+            }
+            if wrong > 0 {
+                eprintln!("buddy: Gemini used a tool wrongly {wrong} time(s)");
                 return ExitCode::FAILURE;
             }
             if play && let Err(e) = play_checked(&r.audio) {

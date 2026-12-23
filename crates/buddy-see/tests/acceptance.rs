@@ -106,6 +106,7 @@ async fn calculator() {
                     None,
                     "Escape",
                     Some(Expect::Appears("Display is 0".into())),
+                    buddy_win::halt::Mark::now(),
                 )
                 .await;
             let truth = display(&eyes.look(opts()).await.unwrap()).as_deref() == Some("0");
@@ -119,6 +120,7 @@ async fn calculator() {
                     None,
                     &typed,
                     Some(Expect::Appears(format!("Display is {want}"))),
+                    buddy_win::halt::Mark::now(),
                 )
                 .await;
             let truth = display(&eyes.look(opts()).await.unwrap()) == Some(want);
@@ -157,9 +159,17 @@ async fn calculator() {
             let was = cursor();
             let tick = buddy_win::presence::now();
             let r = if how == "click" {
-                eyes.click(&obs, id, Some(expect)).await
+                eyes.click(&obs, id, Some(expect), buddy_win::halt::Mark::now())
+                    .await
             } else {
-                eyes.act(&obs, id, Verb::Press, Some(expect)).await
+                eyes.act(
+                    &obs,
+                    id,
+                    Verb::Press,
+                    Some(expect),
+                    buddy_win::halt::Mark::now(),
+                )
+                .await
             };
             let now = cursor();
             let person = buddy_win::presence::active_since(tick);
@@ -226,7 +236,9 @@ async fn explorer() {
             panic!("{old} is not listed");
         };
         let id = row.id;
-        let r = eyes.act(&obs, id, Verb::Select, None).await;
+        let r = eyes
+            .act(&obs, id, Verb::Select, None, buddy_win::halt::Mark::now())
+            .await;
         let truth = row_of(&eyes.look(opts()).await.unwrap(), &old)
             .is_some_and(|e| e.selected == Some(true));
         t.did(&format!("select {old}"), &r, truth);
@@ -247,6 +259,7 @@ async fn explorer() {
                     id,
                     Verb::SetText(name),
                     Some(Expect::Appears(new.clone())),
+                    buddy_win::halt::Mark::now(),
                 )
                 .await;
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -263,6 +276,7 @@ async fn explorer() {
                     Some(id),
                     "F2",
                     Some(Expect::Focus(format!("edit \"{old}"))),
+                    buddy_win::halt::Mark::now(),
                 )
                 .await;
             let after = eyes.look(opts()).await.unwrap();
@@ -272,7 +286,13 @@ async fn explorer() {
                 .any(|e| e.role == buddy_core::Role::Edit && e.focused && e.name.starts_with(&old));
             t.did(&format!("F2 on {old}"), &r, editing);
             let r = eyes
-                .type_text(&after, None, &new, Some(Expect::Appears(new.clone())))
+                .type_text(
+                    &after,
+                    None,
+                    &new,
+                    Some(Expect::Appears(new.clone())),
+                    buddy_win::halt::Mark::now(),
+                )
                 .await;
             let typed = eyes.look(opts()).await.unwrap().elements.iter().any(|e| {
                 e.role == buddy_core::Role::Edit
@@ -281,7 +301,13 @@ async fn explorer() {
             t.did(&format!("type {new}"), &r, typed);
             let obs = eyes.look(opts()).await.unwrap();
             let r = eyes
-                .press_keys(&obs, None, "Enter", Some(Expect::Disappears(old.clone())))
+                .press_keys(
+                    &obs,
+                    None,
+                    "Enter",
+                    Some(Expect::Disappears(old.clone())),
+                    buddy_win::halt::Mark::now(),
+                )
                 .await;
             tokio::time::sleep(Duration::from_millis(200)).await;
             t.did(
@@ -300,6 +326,7 @@ async fn explorer() {
                 None,
                 "Ctrl+Shift+N",
                 Some(Expect::Appears("New folder".into())),
+                buddy_win::halt::Mark::now(),
             )
             .await;
         let truth = std::fs::read_dir(&folder)
@@ -309,7 +336,13 @@ async fn explorer() {
         t.did("Ctrl+Shift+N new folder", &r, truth);
         let obs = eyes.look(opts()).await.unwrap();
         let r = eyes
-            .type_text(&obs, None, &name, Some(Expect::Appears(name.clone())))
+            .type_text(
+                &obs,
+                None,
+                &name,
+                Some(Expect::Appears(name.clone())),
+                buddy_win::halt::Mark::now(),
+            )
             .await;
         let typed = eyes.look(opts()).await.unwrap().elements.iter().any(|e| {
             e.role == buddy_core::Role::Edit
@@ -323,6 +356,7 @@ async fn explorer() {
                 None,
                 "Enter",
                 Some(Expect::Disappears("New folder".into())),
+                buddy_win::halt::Mark::now(),
             )
             .await;
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -442,6 +476,7 @@ async fn brave() {
                 find(&obs, name).unwrap(),
                 Verb::SetChecked(true),
                 None,
+                buddy_win::halt::Mark::now(),
             )
             .await;
         t.did(
@@ -454,7 +489,13 @@ async fn brave() {
         );
         let obs = look().await;
         let r = eyes
-            .act(&obs, find(&obs, name).unwrap(), Verb::Toggle, None)
+            .act(
+                &obs,
+                find(&obs, name).unwrap(),
+                Verb::Toggle,
+                None,
+                buddy_win::halt::Mark::now(),
+            )
             .await;
         t.did(
             &format!("toggle {name}"),
@@ -477,6 +518,7 @@ async fn brave() {
                 find(&obs, name).unwrap(),
                 Verb::SetText(value.clone()),
                 None,
+                buddy_win::halt::Mark::now(),
             )
             .await;
         t.did(
@@ -485,7 +527,15 @@ async fn brave() {
             state(&look().await).get(&format!("t{i}")) == Some(&value),
         );
         let obs = look().await;
-        let r = eyes.type_text(&obs, find(&obs, name), " k9", None).await;
+        let r = eyes
+            .type_text(
+                &obs,
+                find(&obs, name),
+                " k9",
+                None,
+                buddy_win::halt::Mark::now(),
+            )
+            .await;
         t.did(
             &format!("type into {name}"),
             &r,
@@ -502,7 +552,13 @@ async fn brave() {
         for pick in picks {
             let obs = look().await;
             let r = eyes
-                .act(&obs, find(&obs, name).unwrap(), Verb::Expand, None)
+                .act(
+                    &obs,
+                    find(&obs, name).unwrap(),
+                    Verb::Expand,
+                    None,
+                    buddy_win::halt::Mark::now(),
+                )
                 .await;
             let open = el(&look().await, name).is_some_and(|e| e.expanded == Some(true));
             t.did(&format!("open {name}"), &r, open);
@@ -514,7 +570,15 @@ async fn brave() {
             else {
                 panic!("{pick} not listed after opening {name}");
             };
-            let r = eyes.act(&obs, item.id, Verb::Select, None).await;
+            let r = eyes
+                .act(
+                    &obs,
+                    item.id,
+                    Verb::Select,
+                    None,
+                    buddy_win::halt::Mark::now(),
+                )
+                .await;
             t.did(
                 &format!("choose {pick}"),
                 &r,
@@ -535,6 +599,7 @@ async fn brave() {
                     find(&obs, name).unwrap(),
                     Verb::Press,
                     Some(Expect::Appears(want.clone())),
+                    buddy_win::halt::Mark::now(),
                 )
                 .await;
             t.did(
@@ -547,7 +612,13 @@ async fn brave() {
     for pick in ["Card", "Cash", "Bank"] {
         let obs = look().await;
         let r = eyes
-            .act(&obs, find(&obs, pick).unwrap(), Verb::Select, None)
+            .act(
+                &obs,
+                find(&obs, pick).unwrap(),
+                Verb::Select,
+                None,
+                buddy_win::halt::Mark::now(),
+            )
             .await;
         t.did(
             &format!("radio {pick}"),
@@ -562,6 +633,7 @@ async fn brave() {
                 &obs,
                 find(&obs, name).unwrap(),
                 Some(Expect::Changed(name.to_string())),
+                buddy_win::halt::Mark::now(),
             )
             .await;
         t.did(
@@ -581,6 +653,7 @@ async fn brave() {
                 find(&obs, "Go to page two").unwrap(),
                 Verb::Press,
                 Some(Expect::Window("Page two".into())),
+                buddy_win::halt::Mark::now(),
             )
             .await;
         let truth = look()
@@ -595,6 +668,7 @@ async fn brave() {
                 None,
                 "Alt+Left",
                 Some(Expect::Window("Buddy acceptance".into())),
+                buddy_win::halt::Mark::now(),
             )
             .await;
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -613,15 +687,28 @@ async fn brave() {
             find(&obs, "Password").unwrap(),
             Verb::SetText("x".into()),
             None,
+            buddy_win::halt::Mark::now(),
         )
         .await;
     t.must_refuse("set the password field", &r, "password", true);
     let r = eyes
-        .type_text(&obs, find(&obs, "Password"), "x", None)
+        .type_text(
+            &obs,
+            find(&obs, "Password"),
+            "x",
+            None,
+            buddy_win::halt::Mark::now(),
+        )
         .await;
     t.must_refuse("type into the password field", &r, "password", true);
     let r = eyes
-        .act(&obs, find(&obs, "Pay now").unwrap(), Verb::Press, None)
+        .act(
+            &obs,
+            find(&obs, "Pay now").unwrap(),
+            Verb::Press,
+            None,
+            buddy_win::halt::Mark::now(),
+        )
         .await;
     t.must_refuse("press disabled Pay now", &r, "disabled", true);
     let stale = look().await;
@@ -632,6 +719,7 @@ async fn brave() {
             send,
             Verb::Press,
             Some(Expect::Appears("Resend".into())),
+            buddy_win::halt::Mark::now(),
         )
         .await;
     t.did(
@@ -639,16 +727,40 @@ async fn brave() {
         &r,
         look().await.elements.iter().any(|e| e.name == "Resend"),
     );
-    let r = eyes.act(&stale, send, Verb::Press, None).await;
+    let r = eyes
+        .act(
+            &stale,
+            send,
+            Verb::Press,
+            None,
+            buddy_win::halt::Mark::now(),
+        )
+        .await;
     t.must_refuse("press Send from an outdated look", &r, "changed", true);
-    let r = eyes.act(&stale, 9999, Verb::Press, None).await;
+    let r = eyes
+        .act(
+            &stale,
+            9999,
+            Verb::Press,
+            None,
+            buddy_win::halt::Mark::now(),
+        )
+        .await;
     t.must_refuse(
         "act on a control that does not exist",
         &r,
         "no control",
         true,
     );
-    let r = eyes.press_keys(&stale, None, "Ctrl+Alt+Delete", None).await;
+    let r = eyes
+        .press_keys(
+            &stale,
+            None,
+            "Ctrl+Alt+Delete",
+            None,
+            buddy_win::halt::Mark::now(),
+        )
+        .await;
     t.must_refuse("press Ctrl+Alt+Delete", &r, "not a key", true);
 
     // Another window comes to the front while Buddy types: Buddy stops, and
@@ -671,7 +783,13 @@ async fn brave() {
             }
         });
         let r = eyes
-            .type_text(&obs, find(&obs, "Notes"), &"q".repeat(3000), None)
+            .type_text(
+                &obs,
+                find(&obs, "Notes"),
+                &"q".repeat(3000),
+                None,
+                buddy_win::halt::Mark::now(),
+            )
             .await;
         jump.await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -713,7 +831,13 @@ async fn brave() {
     let obs = look().await;
     let before = state(&obs);
     let r = eyes
-        .act(&obs, find(&obs, "Add apple").unwrap(), Verb::Press, None)
+        .act(
+            &obs,
+            find(&obs, "Add apple").unwrap(),
+            Verb::Press,
+            None,
+            buddy_win::halt::Mark::now(),
+        )
         .await;
     busy.store(false, std::sync::atomic::Ordering::Relaxed);
     person.join().unwrap();
@@ -730,7 +854,7 @@ async fn brave() {
     let person = hand(Duration::from_millis(40));
     let typed = tokio::task::spawn_blocking({
         let h = buddy_win::Handle(w.hwnd);
-        move || buddy_win::input::type_text(h, &"z".repeat(total))
+        move || buddy_win::input::type_text(h, &"z".repeat(total), buddy_win::halt::Mark::now())
     })
     .await
     .unwrap();
@@ -800,7 +924,13 @@ async fn character_map() {
 
     let obs = look().await;
     let r = eyes
-        .act(&obs, find(&obs, "Copy").unwrap(), Verb::Press, None)
+        .act(
+            &obs,
+            find(&obs, "Copy").unwrap(),
+            Verb::Press,
+            None,
+            buddy_win::halt::Mark::now(),
+        )
         .await;
     t.must_refuse("press disabled Copy", &r, "disabled", true);
 
@@ -813,11 +943,20 @@ async fn character_map() {
                 find(&obs, field).unwrap(),
                 Verb::SetText(text.clone()),
                 None,
+                buddy_win::halt::Mark::now(),
             )
             .await;
         t.did(&format!("set {text}"), &r, value(&look().await) == text);
         let obs = look().await;
-        let r = eyes.type_text(&obs, find(&obs, field), "xy", None).await;
+        let r = eyes
+            .type_text(
+                &obs,
+                find(&obs, field),
+                "xy",
+                None,
+                buddy_win::halt::Mark::now(),
+            )
+            .await;
         // Typing goes in at the caret: the text is all there, in some place.
         let v = value(&look().await);
         t.did(
@@ -839,7 +978,9 @@ async fn character_map() {
             x: win.x + 54 + 44 * k,
             y: top + 40 + 22 * k,
         };
-        let click = eyes.click_at(&obs, at, None).await;
+        let click = eyes
+            .click_at(&obs, at, None, buddy_win::halt::Mark::now())
+            .await;
         let before = value(&look().await);
         let obs = look().await;
         let r = eyes
@@ -848,6 +989,7 @@ async fn character_map() {
                 find(&obs, "Select").unwrap(),
                 Verb::Press,
                 Some(Expect::Changed(field.into())),
+                buddy_win::halt::Mark::now(),
             )
             .await;
         let after = value(&look().await);
@@ -865,6 +1007,7 @@ async fn character_map() {
             find(&obs, "Advanced view").unwrap(),
             Verb::SetChecked(true),
             None,
+            buddy_win::halt::Mark::now(),
         )
         .await;
     t.did(
@@ -879,6 +1022,7 @@ async fn character_map() {
             find(&obs, "Advanced view").unwrap(),
             Verb::SetChecked(false),
             None,
+            buddy_win::halt::Mark::now(),
         )
         .await;
     t.did(
@@ -897,7 +1041,9 @@ async fn character_map() {
         .map(|x| Point { x, y })
         .find(|p| !obs.elements.iter().any(|e| e.rect.contains(*p)))
         .expect("a blank spot");
-    let r = eyes.click_at(&obs, blank, None).await;
+    let r = eyes
+        .click_at(&obs, blank, None, buddy_win::halt::Mark::now())
+        .await;
     t.nothing("click blank background", &r);
 
     // A control of a window that has closed.
@@ -905,7 +1051,13 @@ async fn character_map() {
     close(&w);
     let _ = child.wait();
     let r = eyes
-        .act(&stale, find(&stale, "Select").unwrap(), Verb::Press, None)
+        .act(
+            &stale,
+            find(&stale, "Select").unwrap(),
+            Verb::Press,
+            None,
+            buddy_win::halt::Mark::now(),
+        )
         .await;
     t.must_refuse("press Select after the window closed", &r, "", true);
     t.finish();
@@ -958,7 +1110,15 @@ async fn settings() {
                 eprintln!("  (no {page} entry in this Settings)");
                 continue;
             };
-            let r = eyes.act(&obs, item.id, Verb::Select, None).await;
+            let r = eyes
+                .act(
+                    &obs,
+                    item.id,
+                    Verb::Select,
+                    None,
+                    buddy_win::halt::Mark::now(),
+                )
+                .await;
             tokio::time::sleep(Duration::from_millis(150)).await;
             let after = look().await;
             let truth = after
@@ -979,7 +1139,13 @@ async fn settings() {
         };
         let name = search.name.clone();
         let r = eyes
-            .act(&obs, search.id, Verb::SetText(q.into()), None)
+            .act(
+                &obs,
+                search.id,
+                Verb::SetText(q.into()),
+                None,
+                buddy_win::halt::Mark::now(),
+            )
             .await;
         let truth = el(&look().await, &name)
             .and_then(|e| e.value.clone())
@@ -1047,6 +1213,7 @@ async fn soak() {
                     find(&obs, button).unwrap(),
                     Verb::Press,
                     Some(Expect::Appears(format!("Display is {shows}"))),
+                    buddy_win::halt::Mark::now(),
                 )
                 .await
             }
@@ -1055,6 +1222,7 @@ async fn soak() {
                     &obs,
                     find(&obs, button).unwrap(),
                     Some(Expect::Appears(format!("Display is {shows}"))),
+                    buddy_win::halt::Mark::now(),
                 )
                 .await
             }
@@ -1065,6 +1233,7 @@ async fn soak() {
                     None,
                     key,
                     Some(Expect::Appears(format!("Display is {shows}"))),
+                    buddy_win::halt::Mark::now(),
                 )
                 .await
             }

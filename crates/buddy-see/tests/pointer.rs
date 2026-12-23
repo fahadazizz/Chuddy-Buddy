@@ -252,7 +252,10 @@ impl Lab<'_> {
         let obs = self.look().await;
         let before = state(&obs);
         let expect = expect(&before);
-        let r = self.eyes.pointer(&obs, gesture(&obs), expect).await;
+        let r = self
+            .eyes
+            .pointer(&obs, gesture(&obs), expect, buddy_win::halt::Mark::now())
+            .await;
         self.eyes.release_pointer().await;
         let after = self.state().await;
         let ok = truth(&before, &after);
@@ -386,6 +389,7 @@ async fn brave_pointer() {
                 rest_ms: 250,
             },
             Some(Expect::Appears("More items".into())),
+            buddy_win::halt::Mark::now(),
         )
         .await;
     let o1 = lab.look().await;
@@ -399,6 +403,7 @@ async fn brave_pointer() {
                 rest_ms: 250,
             },
             Some(Expect::Appears("Deep item".into())),
+            buddy_win::halt::Mark::now(),
         )
         .await;
     let o2 = lab.look().await;
@@ -413,6 +418,7 @@ async fn brave_pointer() {
             &o2,
             Gesture::click(Target::Element(id(&o2, "Deep item"))),
             None,
+            buddy_win::halt::Mark::now(),
         )
         .await;
     eyes.release_pointer().await;
@@ -781,7 +787,12 @@ async fn brave_pointer() {
         let obs = lab.look().await;
         let before = state(&obs);
         let r = eyes
-            .pointer(&obs, Gesture::click(Target::Point(covered)), None)
+            .pointer(
+                &obs,
+                Gesture::click(Target::Point(covered)),
+                None,
+                buddy_win::halt::Mark::now(),
+            )
             .await;
         let after = lab.state().await;
         lab.t.must_refuse(
@@ -807,6 +818,7 @@ async fn brave_pointer() {
                     dwell_ms: 200,
                 },
                 None,
+                buddy_win::halt::Mark::now(),
             )
             .await;
         let after = lab.state().await;
@@ -830,6 +842,7 @@ async fn brave_pointer() {
                 y: wr.top + 100,
             })),
             None,
+            buddy_win::halt::Mark::now(),
         )
         .await;
     lab.t
@@ -871,7 +884,9 @@ async fn brave_pointer() {
             buddy_win::presence::simulate_physical_input();
             Instant::now()
         });
-        let r = eyes.pointer(&obs, g, None).await;
+        let r = eyes
+            .pointer(&obs, g, None, buddy_win::halt::Mark::now())
+            .await;
         let poked = poke.join().unwrap();
         let after = lab.state().await;
         let stopped = if long {
@@ -967,6 +982,7 @@ async fn brave_pointer() {
                     keys: NONE,
                 },
                 Some(Expect::Window(title.into())),
+                buddy_win::halt::Mark::now(),
             )
             .await;
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1062,6 +1078,7 @@ async fn explorer_pointer() {
                     dwell_ms: 500,
                 },
                 None,
+                buddy_win::halt::Mark::now(),
             )
             .await;
         tokio::time::sleep(Duration::from_millis(600)).await;
@@ -1087,6 +1104,7 @@ async fn explorer_pointer() {
             },
             // "Rename" is also on the toolbar; this one is the menu's own.
             Some(Expect::Appears("Show more options".into())),
+            buddy_win::halt::Mark::now(),
         )
         .await;
     let menu = look().await;
@@ -1099,7 +1117,12 @@ async fn explorer_pointer() {
     rules.check("right-click", home, false);
     if let Some(item) = item {
         let r = eyes
-            .pointer(&menu, Gesture::click(Target::Element(item)), None)
+            .pointer(
+                &menu,
+                Gesture::click(Target::Element(item)),
+                None,
+                buddy_win::halt::Mark::now(),
+            )
             .await;
         let obs = look().await;
         let editing = obs
@@ -1109,9 +1132,13 @@ async fn explorer_pointer() {
         t.did("click Rename in the menu", &r, editing);
         rules.check("click menu item", home, false);
         if editing {
-            let _ = eyes.type_text(&obs, None, "g-02", None).await;
+            let _ = eyes
+                .type_text(&obs, None, "g-02", None, buddy_win::halt::Mark::now())
+                .await;
             let obs = look().await;
-            let _ = eyes.press_keys(&obs, None, "Enter", None).await;
+            let _ = eyes
+                .press_keys(&obs, None, "Enter", None, buddy_win::halt::Mark::now())
+                .await;
             tokio::time::sleep(Duration::from_millis(500)).await;
             eprintln!(
                 "    renamed on disk: {}",
@@ -1135,7 +1162,14 @@ async fn explorer_pointer() {
         put_cursor(home);
         rules.start();
         let obs = look().await;
-        let r = eyes.pointer(&obs, click(&obs, stem, keys), None).await;
+        let r = eyes
+            .pointer(
+                &obs,
+                click(&obs, stem, keys),
+                None,
+                buddy_win::halt::Mark::now(),
+            )
+            .await;
         let o = look().await;
         let truth = match label {
             "click selects a file" => selected(&o, "f-03") && !selected(&o, "f-04"),
@@ -1188,6 +1222,7 @@ async fn explorer_pointer() {
                     keys: NONE,
                 },
                 None,
+                buddy_win::halt::Mark::now(),
             )
             .await;
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1222,7 +1257,14 @@ async fn explorer_pointer() {
         rules.start();
         let obs = look().await;
         let r = eyes
-            .wheel_until(&obs, Target::Element(row_id(&obs, "f-")), down, stem, 40)
+            .wheel_until(
+                &obs,
+                Target::Element(row_id(&obs, "f-")),
+                down,
+                stem,
+                40,
+                buddy_win::halt::Mark::now(),
+            )
             .await;
         let o = look().await;
         if there {
@@ -1252,6 +1294,7 @@ async fn explorer_pointer() {
                 keys: NONE,
             },
             Some(Expect::Window("Box".into())),
+            buddy_win::halt::Mark::now(),
         )
         .await;
     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -1274,6 +1317,7 @@ async fn explorer_pointer() {
                     keys: NONE,
                 },
                 Some(Expect::Window(want.to_owned())),
+                buddy_win::halt::Mark::now(),
             )
             .await;
         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -1309,6 +1353,7 @@ async fn explorer_pointer() {
                     dwell_ms: 200,
                 },
                 None,
+                buddy_win::halt::Mark::now(),
             )
             .await;
         let o = look().await;
@@ -1426,7 +1471,12 @@ async fn calculator_pointer() {
                 panic!("no {name} button")
             };
             let r = eyes
-                .pointer(&obs, Gesture::click(Target::Element(btn)), Some(expect))
+                .pointer(
+                    &obs,
+                    Gesture::click(Target::Element(btn)),
+                    Some(expect),
+                    buddy_win::halt::Mark::now(),
+                )
                 .await;
             let o = eyes.look(opts()).await.unwrap();
             let truth = display(&o).as_deref() == Some(want.as_str());
@@ -1435,7 +1485,9 @@ async fn calculator_pointer() {
         }
         // Clear for the next round (Escape is Calculator's clear key).
         let obs = eyes.look(opts()).await.unwrap();
-        let _ = eyes.press_keys(&obs, None, "Escape", None).await;
+        let _ = eyes
+            .press_keys(&obs, None, "Escape", None, buddy_win::halt::Mark::now())
+            .await;
     }
     close(&w);
     t.finish();
@@ -1506,7 +1558,12 @@ async fn settings_pointer() {
             continue;
         };
         let r = eyes
-            .pointer(&obs, Gesture::click(Target::Element(item)), None)
+            .pointer(
+                &obs,
+                Gesture::click(Target::Element(item)),
+                None,
+                buddy_win::halt::Mark::now(),
+            )
             .await;
         tokio::time::sleep(Duration::from_millis(150)).await;
         let after = look().await;
@@ -1543,6 +1600,7 @@ async fn settings_pointer() {
                     keys: NONE,
                 },
                 None,
+                buddy_win::halt::Mark::now(),
             )
             .await;
         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -1562,6 +1620,284 @@ async fn settings_pointer() {
         "lease rules broken: {:?}",
         rules.broken
     );
+}
+
+// ------------------------------------------------------------------- stop
+
+/// Raises a stop `after` from now on another thread, as the stop key's thread
+/// does. Gives when it was raised and, if the left button was down then,
+/// how long after the stop Windows saw it come up (polled every 1 ms).
+fn stop_in(after: Duration) -> std::thread::JoinHandle<(Instant, Option<Duration>)> {
+    std::thread::spawn(move || {
+        std::thread::sleep(after);
+        buddy_win::halt::raise();
+        let raised = Instant::now();
+        // SAFETY: plain query.
+        let down = || unsafe { GetAsyncKeyState(0x01) } as u16 & 0x8000 != 0;
+        if !down() {
+            return (raised, None);
+        }
+        while down() && raised.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (raised, Some(raised.elapsed()))
+    })
+}
+
+/// A stop (the stop key, the spoken stop word, the voice model's stop) ends
+/// what Buddy is doing: a hold, a drag, a touch press and typing end part-way
+/// with nothing left held, a drag drops nowhere, the cursor goes back; a task
+/// stopped between actions does nothing more; a new task after it works.
+/// No person needed: keep your hands off while it runs (about 40 s).
+///
+/// cargo test --release -p buddy-see --test pointer a_stop_ends_what_buddy_is_doing -- --ignored --nocapture
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "drives Brave in a throwaway profile and moves the real cursor"]
+async fn a_stop_ends_what_buddy_is_doing() {
+    use buddy_see::hands::Outcome;
+    use buddy_win::halt::Mark;
+    assert!(buddy_win::ensure_per_monitor_v2());
+    buddy_win::presence::start().unwrap();
+    let work = std::env::temp_dir().join(format!("buddy-stop-{}", std::process::id()));
+    let (mut child, w) = brave_lab(&work).await;
+    let eyes = Eyes::new();
+    let r = window_rect(w.hwnd);
+    let home = Point {
+        x: r.right - 80,
+        y: r.bottom - 60,
+    };
+    let lab = Lab {
+        eyes: &eyes,
+        t: Tally::new("stop"),
+        rules: Rules {
+            broken: Vec::new(),
+            checked: 0,
+            since: 0,
+        },
+        home,
+    };
+    let mut rules = Rules {
+        broken: Vec::new(),
+        checked: 0,
+        since: 0,
+    };
+    let mut failures: Vec<String> = Vec::new();
+    let mut releases: Vec<Duration> = Vec::new();
+    let mut answers: Vec<Duration> = Vec::new();
+    let since = buddy_win::presence::now();
+
+    // Long gestures, stopped part-way.
+    let pad = |o: &Observation| Target::InElement {
+        id: id(o, "Touch pad"),
+        x: 500,
+        y: 500,
+    };
+    type Make = Box<dyn Fn(&Observation) -> Gesture>;
+    let rounds: Vec<(&str, Make, u64)> = vec![
+        (
+            "hold 8 s, stopped at 2 s",
+            Box::new(|o: &Observation| Gesture::Hold {
+                at: Target::Element(id(o, "Hold pad")),
+                button: Button::Left,
+                ms: 8000,
+            }),
+            2000,
+        ),
+        (
+            "drag resting 8 s over the drop zone, stopped at 1.5 s",
+            Box::new(|o: &Observation| Gesture::Drag {
+                from: Target::Element(id(o, "Drag source")),
+                to: Target::Element(
+                    o.elements
+                        .iter()
+                        .find(|e| e.name.starts_with("Dropped") || e.name == "Drop zone")
+                        .expect("the drop zone")
+                        .id,
+                ),
+                button: Button::Left,
+                keys: NONE,
+                dwell_ms: 8000,
+            }),
+            1500,
+        ),
+        (
+            "touch press 8 s, stopped at 2 s",
+            Box::new(move |o: &Observation| {
+                Gesture::Touch(TouchGesture::LongPress {
+                    at: pad(o),
+                    ms: 8000,
+                })
+            }),
+            2000,
+        ),
+    ];
+    for (label, make, after) in rounds {
+        put_cursor(home);
+        rules.start();
+        let obs = lab.look().await;
+        let before = state(&obs);
+        let task = Mark::now();
+        let stop = stop_in(Duration::from_millis(after));
+        let rep = eyes.pointer(&obs, make(&obs), None, task).await;
+        let returned = Instant::now();
+        let (raised, release) = stop.join().unwrap();
+        eyes.release_pointer().await;
+        let st = lab.state().await;
+        let answer = returned.saturating_duration_since(raised);
+        eprintln!(
+            "  {label}: {:?}; button up {release:?} after the stop; report {answer:?} after",
+            rep.outcome
+        );
+        answers.push(answer);
+        if let Some(d) = release {
+            releases.push(d);
+        }
+        if !matches!(rep.outcome, Outcome::Stopped { .. }) {
+            failures.push(format!("{label}: {:?}", rep.outcome));
+        }
+        if returned < raised {
+            failures.push(format!("{label}: ended before the stop"));
+        }
+        let ok = match label.split(' ').next() {
+            // The press starts after Buddy's checks (hands still, window in
+            // front), so it lasts somewhat less than the time to the stop;
+            // never the full 8 s.
+            Some("hold") => (300..4000).contains(&num(&st, "hold")),
+            Some("drag") => num(&st, "drop") == num(&before, "drop"),
+            _ => (300..4000).contains(&num(&st, "tlong")),
+        };
+        if !ok {
+            failures.push(format!(
+                "{label}: the page shows it went on (hold {}, drops {} -> {}, touch {})",
+                num(&st, "hold"),
+                num(&before, "drop"),
+                num(&st, "drop"),
+                num(&st, "tlong")
+            ));
+        }
+        rules.check(label, home, false);
+    }
+
+    // Typing, stopped part-way.
+    let label = "type 3000 characters, stopped at 0.5 s";
+    let total = 3000;
+    let obs = lab.look().await;
+    let task = Mark::now();
+    let stop = stop_in(Duration::from_millis(500));
+    let rep = eyes
+        .type_text(
+            &obs,
+            Some(id(&obs, "Text box")),
+            &"x".repeat(total),
+            None,
+            task,
+        )
+        .await;
+    let returned = Instant::now();
+    let (raised, _) = stop.join().unwrap();
+    let answer = returned.saturating_duration_since(raised);
+    answers.push(answer);
+    let typed = lab
+        .look()
+        .await
+        .elements
+        .iter()
+        .find(|e| e.name == "Text box")
+        .and_then(|e| e.value.clone())
+        .unwrap_or_default()
+        .matches('x')
+        .count();
+    eprintln!(
+        "  {label}: {:?}; {typed} of {total} typed; report {answer:?} after the stop",
+        rep.outcome
+    );
+    if !matches!(rep.outcome, Outcome::Stopped { .. }) || typed == 0 || typed >= total {
+        failures.push(format!("{label}: {:?}, {typed} typed", rep.outcome));
+    }
+    rules.check(label, home, true);
+
+    // A task stopped between its actions does nothing more.
+    let label = "the next action of a stopped task";
+    put_cursor(home);
+    let obs = lab.look().await;
+    let before = state(&obs);
+    let task = Mark::now();
+    buddy_win::halt::raise();
+    let t = Instant::now();
+    let rep = eyes
+        .pointer(
+            &obs,
+            Gesture::click(Target::Element(id(&obs, "Click pad"))),
+            None,
+            task,
+        )
+        .await;
+    let took = t.elapsed();
+    let st = lab.state().await;
+    eprintln!("  {label}: {:?} in {took:?}", rep.outcome);
+    if !matches!(rep.outcome, Outcome::Stopped { .. }) || num(&st, "pd") != num(&before, "pd") {
+        failures.push(format!(
+            "{label}: {:?}, pad presses {} -> {}",
+            rep.outcome,
+            num(&before, "pd"),
+            num(&st, "pd")
+        ));
+    }
+    if took > Duration::from_millis(50) {
+        failures.push(format!("{label}: took {took:?} to refuse"));
+    }
+
+    // A new task after the stops works.
+    let label = "a new task after the stops";
+    put_cursor(home);
+    rules.start();
+    let obs = lab.look().await;
+    let before = state(&obs);
+    let rep = eyes
+        .pointer(
+            &obs,
+            Gesture::click(Target::Element(id(&obs, "Click pad"))),
+            None,
+            Mark::now(),
+        )
+        .await;
+    let st = lab.state().await;
+    eprintln!("  {label}: {:?}", rep.outcome);
+    if num(&st, "pd") != num(&before, "pd") + 1 {
+        failures.push(format!(
+            "{label}: {:?}, the pad was not pressed",
+            rep.outcome
+        ));
+    }
+    rules.check(label, home, false);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let _ = std::fs::remove_dir_all(&work);
+    drop(lab);
+    let slowest = |v: &[Duration]| v.iter().max().copied().unwrap_or_default();
+    eprintln!(
+        "\n   button up after a stop: slowest {:?} of {:?}\n   report after a stop: slowest {:?} of {:?}\n   lease rules: {} checked, {} broken",
+        slowest(&releases),
+        releases,
+        slowest(&answers),
+        answers,
+        rules.checked,
+        rules.broken.len()
+    );
+    assert!(
+        !buddy_win::presence::active_since(since),
+        "you used the mouse or keyboard during the test, so it can't judge Buddy; run it again hands off"
+    );
+    failures.extend(rules.broken);
+    if slowest(&releases) > Duration::from_millis(50) {
+        failures.push(format!(
+            "a button stayed down {:?} after a stop",
+            slowest(&releases)
+        ));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 // ------------------------------------------------------------ by hand
@@ -1674,7 +2010,9 @@ async fn person_takes_over_by_hand() {
             }
             lab.rules.start();
             let t0 = Instant::now();
-            let rep = eyes.pointer(&obs, g, None).await;
+            let rep = eyes
+                .pointer(&obs, g, None, buddy_win::halt::Mark::now())
+                .await;
             let returned = Instant::now();
             let took = t0.elapsed();
             // The person's own key or button may still be down right after

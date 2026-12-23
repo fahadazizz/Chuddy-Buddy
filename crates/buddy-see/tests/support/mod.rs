@@ -84,6 +84,7 @@ pub fn kind(o: &Outcome) -> &'static str {
         Outcome::NoEffect { .. } => "NoEffect",
         Outcome::Unexpected { .. } => "Unexpected",
         Outcome::Interrupted { .. } => "Interrupted",
+        Outcome::Stopped { .. } => "Stopped",
         Outcome::Refused { .. } => "Refused",
         Outcome::NeedsAdmin { .. } => "NeedsAdmin",
         Outcome::StoppedResponding { .. } => "StoppedResponding",
@@ -156,6 +157,7 @@ impl Tally {
             Outcome::NoEffect { detail } => detail.clone(),
             Outcome::Unexpected { wanted, changes } => format!("wanted {wanted}; {changes:?}"),
             Outcome::Happened { changes } => format!("{changes:?}"),
+            Outcome::Stopped { changes } => format!("stopped; {changes:?}"),
             Outcome::NeedsAdmin { window } => format!("needs administrator: {window}"),
             Outcome::StoppedResponding { changes } => format!("stopped responding; {changes:?}"),
         };

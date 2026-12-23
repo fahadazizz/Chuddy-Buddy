@@ -59,8 +59,9 @@ async fn the_copy_refuses_a_pipe_served_by_anyone_but_its_buddy() {
     // must refuse and exit with a failure.
     let name = pipe_name();
     let server = elevate::user_only_pipe(&name).unwrap();
+    let link = buddy_win::halt::Link::new().unwrap();
     let mut copy = std::process::Command::new(BUDDY)
-        .args(["hands", "--pipe", &name, "--parent"])
+        .args(["hands", "--pipe", &name, "--halt", link.name(), "--parent"])
         .arg(std::process::id().to_string())
         .spawn()
         .unwrap();
@@ -74,17 +75,42 @@ async fn the_copy_refuses_a_pipe_served_by_anyone_but_its_buddy() {
 
 #[test]
 fn the_copy_refuses_a_pipe_that_is_not_buddys() {
+    let link = buddy_win::halt::Link::new().unwrap();
     let status = std::process::Command::new(BUDDY)
         .args([
             "hands",
             "--pipe",
             r"\\.\pipe\something-else",
+            "--halt",
+            link.name(),
             "--parent",
             "4",
         ])
         .status()
         .unwrap();
     assert!(!status.success());
+}
+
+/// A copy that could not be stopped must not act: it refuses a stop line
+/// that is not Buddy's or that it can't open, before touching the pipe.
+#[tokio::test]
+async fn the_copy_refuses_to_run_without_buddys_stop_line() {
+    for halt in [
+        r"Local\something-else".to_owned(),
+        format!(r"Local\buddy-halt-{}", elevate::random_hex(16)),
+    ] {
+        let name = pipe_name();
+        let server = elevate::user_only_pipe(&name).unwrap();
+        let mut copy = std::process::Command::new(BUDDY)
+            .args(["hands", "--pipe", &name, "--halt", &halt, "--parent"])
+            .arg(std::process::id().to_string())
+            .spawn()
+            .unwrap();
+        let status = wait_exit(&mut copy, Duration::from_secs(10));
+        assert_eq!(status, Some(false), "{halt}: the copy must refuse");
+        let connected = tokio::time::timeout(Duration::from_millis(300), server.connect()).await;
+        assert!(connected.is_err(), "{halt}: it must not reach the pipe");
+    }
 }
 
 #[tokio::test]
@@ -152,6 +178,7 @@ async fn the_copy_answers_and_ends_when_told_or_left_idle() {
         target: None,
         keys: "Escape".into(),
         expect: None,
+        halt: 0,
     }))
     .await
     .unwrap();
@@ -219,9 +246,36 @@ impl Relay {
     }
 
     fn ask(&mut self, req: &Request) -> Response {
-        use std::io::{BufRead, Write};
+        self.send(req);
+        self.answer()
+    }
+
+    fn send(&mut self, req: &Request) {
+        use std::io::Write;
         writeln!(self.input, "{}", serde_json::to_string(req).unwrap()).unwrap();
         self.input.flush().unwrap();
+    }
+
+    /// A stop raised in the relay (Buddy's side), as the stop key does.
+    fn halt(&mut self) {
+        use std::io::Write;
+        writeln!(self.input, "halt").unwrap();
+        self.input.flush().unwrap();
+    }
+
+    fn answer_report(&mut self) -> Report {
+        match self.answer() {
+            Response::Report { report, after } => {
+                let mut r = *report;
+                r.after = after.map(|a| *a);
+                r
+            }
+            other => panic!("a report: {other:?}"),
+        }
+    }
+
+    fn answer(&mut self) -> Response {
+        use std::io::BufRead;
         let mut line = String::new();
         self.output.read_line(&mut line).unwrap();
         assert!(!line.is_empty(), "the relay ended");
@@ -358,6 +412,7 @@ async fn calculator_through_the_copy() {
         id: id(&o, "Seven"),
         verb: Verb::Press,
         expect: Some(Expect::Appears("Display is 7".into())),
+        halt: 0,
     });
     verified("press Seven", &r);
     let after = r.after.expect("the report brings the look after");
@@ -368,6 +423,7 @@ async fn calculator_through_the_copy() {
         look: after.remote.unwrap(),
         gesture: Gesture::click(Target::Element(id(&after, "Plus"))),
         expect: Some(Expect::Appears("Expression is 7 +".into())),
+        halt: 0,
     });
     verified("click Plus", &r);
 
@@ -377,6 +433,7 @@ async fn calculator_through_the_copy() {
         target: None,
         text: "5=".into(),
         expect: Some(Expect::Appears("Display is 12".into())),
+        halt: 0,
     });
     verified("type 5=", &r);
     let truth = display(&relay.look());
@@ -389,8 +446,93 @@ async fn calculator_through_the_copy() {
         target: None,
         keys: "Escape".into(),
         expect: Some(Expect::Appears("Display is 0".into())),
+        halt: 0,
     });
     verified("keys Escape", &r);
+
+    // A stop in Buddy reaches the copy on its own line. A task marked before
+    // the stop (count 0) gets nothing more done: the press is refused.
+    relay.halt();
+    let o = relay.look();
+    let r = relay.report(Request::Act {
+        look: o.remote.unwrap(),
+        id: id(&o, "Seven"),
+        verb: Verb::Press,
+        expect: None,
+        halt: 0,
+    });
+    eprintln!("  press after a stop: {:?}", r.outcome);
+    assert!(
+        matches!(r.outcome, Outcome::Stopped { .. }),
+        "a stopped task's next action must not run: {:?}",
+        r.outcome
+    );
+    assert_eq!(
+        display(&relay.look()).as_deref(),
+        Some("0"),
+        "nothing was pressed"
+    );
+    // A new task (marked after that stop: count 1) works.
+    let o = relay.look();
+    let r = relay.report(Request::Act {
+        look: o.remote.unwrap(),
+        id: id(&o, "One"),
+        verb: Verb::Press,
+        expect: Some(Expect::Appears("Display is 1".into())),
+        halt: 1,
+    });
+    verified("press One in a new task", &r);
+
+    // A stop while the copy types: it ends there, part-way.
+    let o = relay.look();
+    let total = 400;
+    relay.send(&Request::Type {
+        look: o.remote.unwrap(),
+        target: None,
+        text: "+1".repeat(total / 2),
+        expect: None,
+        halt: 1,
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    let stop = Instant::now();
+    relay.halt();
+    let r = relay.answer_report();
+    eprintln!(
+        "  typing stopped: {:?}, answer {} ms after the stop",
+        r.outcome,
+        stop.elapsed().as_millis()
+    );
+    assert!(
+        matches!(r.outcome, Outcome::Stopped { .. }),
+        "typing must end on a stop: {:?}",
+        r.outcome
+    );
+    // Calculator works through keys already queued: let it finish, then
+    // read how far the sum got ("Expression is N +").
+    std::thread::sleep(Duration::from_millis(1500));
+    let o = relay.look();
+    let reached: u32 = o
+        .app_texts
+        .iter()
+        .map(|t| t.text.as_str())
+        .chain(o.elements.iter().map(|e| e.name.as_str()))
+        .find_map(|t| t.strip_prefix("Expression is "))
+        .and_then(|e| e.trim_end_matches('+').trim().replace(',', "").parse().ok())
+        .expect("Calculator shows the running sum");
+    eprintln!("  Calculator reached {reached} of {}", 1 + total / 2);
+    assert!(
+        (2..(1 + total / 2) as u32).contains(&reached),
+        "typing must have begun and must end part-way: reached {reached}"
+    );
+    let o = relay.look();
+    let r = relay.report(Request::Keys {
+        look: o.remote.unwrap(),
+        target: None,
+        keys: "Escape".into(),
+        expect: Some(Expect::Appears("Display is 0".into())),
+        halt: 2,
+    });
+    verified("keys Escape after the stops", &r);
 
     // A look the copy no longer keeps is refused, not acted on.
     for _ in 0..5 {
@@ -401,6 +543,7 @@ async fn calculator_through_the_copy() {
         target: None,
         keys: "Escape".into(),
         expect: None,
+        halt: 2,
     }) {
         Response::Error { message } => assert!(message.contains("too old"), "{message}"),
         other => panic!("an old look must be refused: {other:?}"),
@@ -413,6 +556,7 @@ async fn calculator_through_the_copy() {
         target: None,
         keys: "Alt+F4".into(),
         expect: None,
+        halt: 2,
     });
     eprintln!("  Alt+F4: {:?}", r.outcome);
     let t = Instant::now();

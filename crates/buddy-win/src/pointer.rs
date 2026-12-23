@@ -11,6 +11,7 @@
 //! - the cursor is put back at the end, unless the person moved it;
 //! - the person's "swap mouse buttons" setting is respected.
 
+use crate::halt::Mark;
 use std::time::Duration;
 
 use buddy_core::Point;
@@ -199,6 +200,8 @@ pub struct Lease {
     allowed: Vec<Handle>,
     saved: Point,
     started: u64,
+    /// The action this gesture belongs to: a stop since then ends it.
+    halt: Mark,
     desk: Desk,
     swapped: bool,
     pos: Point,
@@ -212,7 +215,7 @@ pub struct Lease {
 impl Lease {
     /// Begins a gesture in `window` (which must be in front). `also` lists
     /// other windows it may press in (the target of a drag between windows).
-    pub fn begin(window: Handle, also: &[Handle]) -> Result<Self, InputError> {
+    pub fn begin(window: Handle, also: &[Handle], halt: Mark) -> Result<Self, InputError> {
         // SAFETY: plain query.
         let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
         if front.0 as isize != window.0 {
@@ -225,6 +228,7 @@ impl Lease {
             allowed,
             saved,
             started: presence::now(),
+            halt,
             desk: Desk::now(),
             // SAFETY: plain query.
             swapped: unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0,
@@ -255,19 +259,31 @@ impl Lease {
         presence::active_since(self.started)
     }
 
+    /// A parked lease serving the next action: a stop is judged from that
+    /// action's start (the person still from the lease's).
+    pub fn rearm(&mut self, halt: Mark) {
+        self.halt = halt;
+    }
+
+    /// Why the gesture must end now, if it must: a stop, or the person.
+    fn check(&self) -> Result<(), InputError> {
+        if self.halt.stopped() {
+            Err(InputError::Stopped)
+        } else if self.person_moved() {
+            Err(InputError::TookOver)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Runs `steps`; stops at the first problem (the lease stays valid, so
     /// `end` or drop still releases everything).
     pub fn run(&mut self, steps: &[Step]) -> Result<(), InputError> {
         for step in steps {
-            if self.person_moved() {
-                return Err(InputError::TookOver);
-            }
+            self.check()?;
             self.step(step)?;
         }
-        if self.person_moved() {
-            return Err(InputError::TookOver);
-        }
-        Ok(())
+        self.check()
     }
 
     fn step(&mut self, step: &Step) -> Result<(), InputError> {
@@ -285,9 +301,7 @@ impl Lease {
                     // between, the person check above each step suffices.
                     self.move_to(p, MOUSEEVENTF_MOVE_NOCOALESCE, i == 1 || i == n)?;
                     if i < n {
-                        if self.person_moved() {
-                            return Err(InputError::TookOver);
-                        }
+                        self.check()?;
                         std::thread::sleep(every);
                     }
                 }
@@ -324,9 +338,7 @@ impl Lease {
                 // Wait in small slices so the person is noticed quickly.
                 let until = std::time::Instant::now() + d;
                 while std::time::Instant::now() < until {
-                    if self.person_moved() {
-                        return Err(InputError::TookOver);
-                    }
+                    self.check()?;
                     std::thread::sleep(Duration::from_millis(5).min(d));
                 }
                 Ok(())
@@ -424,8 +436,13 @@ impl Drop for Lease {
 }
 
 /// Runs a whole gesture in one lease.
-pub fn gesture(window: Handle, also: &[Handle], steps: &[Step]) -> Result<(), InputError> {
-    let mut lease = Lease::begin(window, also)?;
+pub fn gesture(
+    window: Handle,
+    also: &[Handle],
+    steps: &[Step],
+    halt: Mark,
+) -> Result<(), InputError> {
+    let mut lease = Lease::begin(window, also, halt)?;
     let ran = lease.run(steps);
     let ended = lease.end();
     ran.and(ended)

@@ -3,9 +3,11 @@
 //! all Win32 lives in `buddy-win`.
 #![forbid(unsafe_code)]
 
+pub mod clock;
 pub mod config;
 pub mod geom;
 pub mod hotkey;
+pub mod resample;
 pub mod role;
 pub mod supervisor;
 

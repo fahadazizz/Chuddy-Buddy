@@ -437,21 +437,40 @@ async fn a_hung_app_gets_no_input_and_a_hang_during_an_action_is_reported() {
     };
     let t = Instant::now();
     let r = eyes
-        .type_text(&awake, Some(note), "should never arrive", None)
+        .type_text(
+            &awake,
+            Some(note),
+            "should never arrive",
+            None,
+            buddy_win::halt::Mark::now(),
+        )
         .await;
     refused("type", &r, t.elapsed());
     let t = Instant::now();
     let r = eyes
-        .pointer(&awake, Gesture::click(Target::Element(note)), None)
+        .pointer(
+            &awake,
+            Gesture::click(Target::Element(note)),
+            None,
+            buddy_win::halt::Mark::now(),
+        )
         .await;
     refused("click", &r, t.elapsed());
     let t = Instant::now();
     let r = eyes
-        .act(&awake, approve, buddy_win::Verb::Press, None)
+        .act(
+            &awake,
+            approve,
+            buddy_win::Verb::Press,
+            None,
+            buddy_win::halt::Mark::now(),
+        )
         .await;
     refused("press", &r, t.elapsed());
     let t = Instant::now();
-    let r = eyes.press_keys(&awake, None, "Enter", None).await;
+    let r = eyes
+        .press_keys(&awake, None, "Enter", None, buddy_win::halt::Mark::now())
+        .await;
     refused("keys", &r, t.elapsed());
     app.wait_awake(Duration::from_secs(15)).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -478,6 +497,7 @@ async fn a_hung_app_gets_no_input_and_a_hang_during_an_action_is_reported() {
             id(&o, "Save"),
             buddy_win::Verb::Press,
             Some(Expect::Appears("Saved 1".into())),
+            buddy_win::halt::Mark::now(),
         )
         .await;
     eprintln!(
@@ -502,6 +522,7 @@ async fn a_hung_app_gets_no_input_and_a_hang_during_an_action_is_reported() {
             id(&o, "Approve"),
             buddy_win::Verb::Press,
             Some(Expect::Appears("Approved 1".into())),
+            buddy_win::halt::Mark::now(),
         )
         .await;
     let took = t.elapsed();

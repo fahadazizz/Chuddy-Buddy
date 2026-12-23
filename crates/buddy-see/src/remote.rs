@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use buddy_win::Verb;
 use buddy_win::elevate::{self, ElevateError, Started};
+use buddy_win::halt::{Link, Mark};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer};
@@ -31,28 +32,38 @@ pub enum Request {
     Look {
         ocr: bool,
     },
+    // `halt` on an action: the task's stop mark, counted in stops sent on
+    // the stop line since it was made (buddy_win::halt::Link).
     Act {
         look: u64,
         id: u32,
         verb: Verb,
         expect: Option<Expect>,
+        #[serde(default)]
+        halt: u64,
     },
     Type {
         look: u64,
         target: Option<u32>,
         text: String,
         expect: Option<Expect>,
+        #[serde(default)]
+        halt: u64,
     },
     Keys {
         look: u64,
         target: Option<u32>,
         keys: String,
         expect: Option<Expect>,
+        #[serde(default)]
+        halt: u64,
     },
     Pointer {
         look: u64,
         gesture: Gesture,
         expect: Option<Expect>,
+        #[serde(default)]
+        halt: u64,
     },
     WheelUntil {
         look: u64,
@@ -60,6 +71,8 @@ pub enum Request {
         down: bool,
         phrase: String,
         max: u32,
+        #[serde(default)]
+        halt: u64,
     },
     ReleasePointer,
     /// Bring this window to the front (only the approved app's).
@@ -257,30 +270,74 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                     Some(before) => {
                         let mut report = match other {
                             Request::Act {
-                                id, verb, expect, ..
-                            } => eyes.act(before, id, verb, expect).await,
+                                id,
+                                verb,
+                                expect,
+                                halt,
+                                ..
+                            } => {
+                                eyes.act(before, id, verb, expect, Mark::from_count(halt))
+                                    .await
+                            }
                             Request::Type {
                                 target,
                                 text,
                                 expect,
+                                halt,
                                 ..
-                            } => eyes.type_text(before, target, &text, expect).await,
+                            } => {
+                                eyes.type_text(
+                                    before,
+                                    target,
+                                    &text,
+                                    expect,
+                                    Mark::from_count(halt),
+                                )
+                                .await
+                            }
                             Request::Keys {
                                 target,
                                 keys,
                                 expect,
+                                halt,
                                 ..
-                            } => eyes.press_keys(before, target, &keys, expect).await,
+                            } => {
+                                eyes.press_keys(
+                                    before,
+                                    target,
+                                    &keys,
+                                    expect,
+                                    Mark::from_count(halt),
+                                )
+                                .await
+                            }
                             Request::Pointer {
-                                gesture, expect, ..
-                            } => eyes.pointer(before, gesture, expect).await,
+                                gesture,
+                                expect,
+                                halt,
+                                ..
+                            } => {
+                                eyes.pointer(before, gesture, expect, Mark::from_count(halt))
+                                    .await
+                            }
                             Request::WheelUntil {
                                 at,
                                 down,
                                 phrase,
                                 max,
+                                halt,
                                 ..
-                            } => eyes.wheel_until(before, at, down, &phrase, max).await,
+                            } => {
+                                eyes.wheel_until(
+                                    before,
+                                    at,
+                                    down,
+                                    &phrase,
+                                    max,
+                                    Mark::from_count(halt),
+                                )
+                                .await
+                            }
                             _ => unreachable!("handled above"),
                         };
                         // A look after that shows an unapproved administrator
@@ -374,6 +431,8 @@ pub struct Remote {
     writer: tokio::io::WriteHalf<NamedPipeServer>,
     child: Child,
     pub elevated: bool,
+    /// The stop line to the copy; closed with it.
+    link: Link,
 }
 
 impl std::fmt::Debug for Remote {
@@ -408,7 +467,14 @@ impl Remote {
         let name = format!(r"\\.\pipe\buddy-hands-{}", elevate::random_hex(16));
         let server =
             elevate::user_only_pipe(&name).map_err(|e| RemoteError::Pipe(e.to_string()))?;
-        let mut args = format!("hands --pipe {name} --parent {}", std::process::id());
+        // Stops reach the copy on their own line: the pipe is busy while
+        // an action runs.
+        let link = Link::new().map_err(|e| RemoteError::Pipe(e.to_string()))?;
+        let mut args = format!(
+            "hands --pipe {name} --parent {} --halt {}",
+            std::process::id(),
+            link.name()
+        );
         if let Some(pid) = only {
             args.push_str(&format!(" --only {pid}"));
         }
@@ -478,6 +544,7 @@ impl Remote {
             writer,
             child,
             elevated,
+            link,
         })
     }
 
@@ -507,6 +574,11 @@ impl Remote {
             .ok_or_else(|| RemoteError::Pipe("that look was not taken by the copy".into()))
     }
 
+    /// The report for a task stopped before this action: nothing is sent.
+    fn stopped() -> Report {
+        crate::hands::stopped(Default::default(), 0.0, 0.0, None)
+    }
+
     async fn report(&mut self, req: Request) -> Result<Report, RemoteError> {
         match self.ask(&req).await? {
             Response::Report { report, after } => {
@@ -525,9 +597,14 @@ impl Remote {
         id: u32,
         verb: Verb,
         expect: Option<Expect>,
+        halt: Mark,
     ) -> Result<Report, RemoteError> {
         let look = Self::id(before)?;
+        let Some(halt) = self.link.count(halt) else {
+            return Ok(Self::stopped());
+        };
         self.report(Request::Act {
+            halt,
             look,
             id,
             verb,
@@ -542,9 +619,14 @@ impl Remote {
         target: Option<u32>,
         text: &str,
         expect: Option<Expect>,
+        halt: Mark,
     ) -> Result<Report, RemoteError> {
         let look = Self::id(before)?;
+        let Some(halt) = self.link.count(halt) else {
+            return Ok(Self::stopped());
+        };
         self.report(Request::Type {
+            halt,
             look,
             target,
             text: text.to_owned(),
@@ -559,9 +641,14 @@ impl Remote {
         target: Option<u32>,
         keys: &str,
         expect: Option<Expect>,
+        halt: Mark,
     ) -> Result<Report, RemoteError> {
         let look = Self::id(before)?;
+        let Some(halt) = self.link.count(halt) else {
+            return Ok(Self::stopped());
+        };
         self.report(Request::Keys {
+            halt,
             look,
             target,
             keys: keys.to_owned(),
@@ -575,9 +662,14 @@ impl Remote {
         before: &Observation,
         gesture: Gesture,
         expect: Option<Expect>,
+        halt: Mark,
     ) -> Result<Report, RemoteError> {
         let look = Self::id(before)?;
+        let Some(halt) = self.link.count(halt) else {
+            return Ok(Self::stopped());
+        };
         self.report(Request::Pointer {
+            halt,
             look,
             gesture,
             expect,
@@ -592,9 +684,14 @@ impl Remote {
         down: bool,
         phrase: &str,
         max: u32,
+        halt: Mark,
     ) -> Result<Report, RemoteError> {
         let look = Self::id(before)?;
+        let Some(halt) = self.link.count(halt) else {
+            return Ok(Self::stopped());
+        };
         self.report(Request::WheelUntil {
+            halt,
             look,
             at,
             down,
@@ -656,6 +753,7 @@ mod tests {
                 y: 990,
             }),
             expect: Some(Expect::Appears("Saved".into())),
+            halt: 3,
         };
         let line = serde_json::to_string(&req).unwrap();
         assert!(!line.contains('\n'));

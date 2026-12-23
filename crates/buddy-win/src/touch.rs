@@ -5,6 +5,7 @@
 //! the person's own input stops the gesture at once, every contact is lifted
 //! on any exit, and the cursor is put back unless the person moved it.
 
+use crate::halt::Mark;
 use std::time::Duration;
 
 use buddy_core::Point;
@@ -260,7 +261,12 @@ impl Drop for Device {
 
 /// Runs touch `frames` in `window` (in front); `also` lists other windows a
 /// finger may come down on.
-pub fn gesture(window: Handle, also: &[Handle], frames: &[Frame]) -> Result<(), InputError> {
+pub fn gesture(
+    window: Handle,
+    also: &[Handle],
+    frames: &[Frame],
+    halt: Mark,
+) -> Result<(), InputError> {
     // SAFETY: plain query.
     if unsafe { GetForegroundWindow() }.0 as isize != window.0 {
         return Err(InputError::NotInFront);
@@ -278,6 +284,9 @@ pub fn gesture(window: Handle, also: &[Handle], frames: &[Frame]) -> Result<(), 
     let result = (|| {
         let mut device = Device::new()?;
         for f in frames {
+            if halt.stopped() {
+                return Err(InputError::Stopped);
+            }
             if presence::active_since(started) {
                 return Err(InputError::TookOver);
             }

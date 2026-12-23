@@ -4,15 +4,18 @@
 pub mod act;
 pub mod audio;
 pub mod capture;
+pub mod clock;
 mod com;
 pub mod display;
 pub mod elevate;
+pub mod halt;
 pub mod hotkey;
 pub mod input;
 pub mod ocr;
 pub mod pointer;
 pub mod presence;
 pub mod secret;
+pub mod stopword;
 pub mod talk;
 pub mod touch;
 pub mod uia;

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -166,6 +166,7 @@ pub enum Event {
 enum Cmd {
     Send(ClientMessage),
     Audio(Instant, Vec<u8>),
+    Renew,
     Close,
 }
 
@@ -175,6 +176,9 @@ pub struct Session {
     cmds: mpsc::UnboundedSender<Cmd>,
     events: mpsc::UnboundedReceiver<Event>,
     task: Option<JoinHandle<()>>,
+    /// Set on close: cuts short a connect or back-off wait under way, which
+    /// on a network that hangs would otherwise hold the close for minutes.
+    closing: watch::Sender<bool>,
 }
 
 impl Session {
@@ -182,11 +186,13 @@ impl Session {
     pub fn start(cfg: SessionConfig) -> Self {
         let (cmds, cmd_rx) = mpsc::unbounded_channel();
         let (ev_tx, events) = mpsc::unbounded_channel();
-        let task = tokio::spawn(Manager::new(cfg, ev_tx).run(cmd_rx));
+        let (closing, closing_rx) = watch::channel(false);
+        let task = tokio::spawn(Manager::new(cfg, ev_tx, closing_rx).run(cmd_rx));
         Self {
             cmds,
             events,
             task: Some(task),
+            closing,
         }
     }
 
@@ -219,8 +225,16 @@ impl Session {
         self.events.recv().await
     }
 
+    /// Drops the connection (an answer never came on it, so it may be dead,
+    /// and the unanswered turn is not asked again); the conversation goes
+    /// on over a new one, resumed with the handle.
+    pub fn renew(&self) {
+        let _ = self.cmds.send(Cmd::Renew);
+    }
+
     /// Closes the connection cleanly and waits for the manager to end.
     pub async fn close(mut self) {
+        let _ = self.closing.send(true);
         let _ = self.cmds.send(Cmd::Close);
         if let Some(t) = self.task.take() {
             let _ = t.await;
@@ -230,6 +244,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        let _ = self.closing.send(true);
         let _ = self.cmds.send(Cmd::Close);
     }
 }
@@ -283,10 +298,22 @@ struct Manager {
     in_turn: bool,
     turn: Option<Turn>,
     go_away_by: Option<Instant>,
+    /// Given up on reaching the server (and when), until a connection
+    /// works again. Meanwhile only something new tries again (see
+    /// [`Manager::tries_again`]), so what was queued behind the lost input
+    /// doesn't run the back-off once each.
+    gave_up: Option<Instant>,
+    /// Messages dropped while given up, said once the server is back.
+    dropped_while_lost: u32,
+    closing: watch::Receiver<bool>,
 }
 
 impl Manager {
-    fn new(cfg: SessionConfig, events: mpsc::UnboundedSender<Event>) -> Self {
+    fn new(
+        cfg: SessionConfig,
+        events: mpsc::UnboundedSender<Event>,
+        closing: watch::Receiver<bool>,
+    ) -> Self {
         let (links_tx, links_rx) = mpsc::unbounded_channel();
         Self {
             cfg,
@@ -301,6 +328,9 @@ impl Manager {
             in_turn: false,
             turn: None,
             go_away_by: None,
+            gave_up: None,
+            dropped_while_lost: 0,
+            closing,
         }
     }
 
@@ -346,7 +376,23 @@ impl Manager {
         at
     }
 
+    fn closing(&self) -> bool {
+        *self.closing.borrow()
+    }
+
+    /// Resolves once the session is closing.
+    fn closed(&self) -> impl Future<Output = ()> + use<> {
+        let mut c = self.closing.clone();
+        async move {
+            let _ = c.wait_for(|v| *v).await;
+        }
+    }
+
     async fn command(&mut self, c: Cmd) {
+        if self.closing() {
+            // What was queued before the close is not sent.
+            return;
+        }
         let msg = match c {
             Cmd::Audio(at, pcm) => {
                 if !self.cfg.push_to_talk && at.elapsed() > self.cfg.stale_audio {
@@ -359,10 +405,20 @@ impl Manager {
                 ClientMessage::audio(&pcm)
             }
             Cmd::Send(m) => m,
+            Cmd::Renew => {
+                self.renew().await;
+                return;
+            }
             Cmd::Close => return,
         };
-        if self.link.is_none() && !self.open_or_lost(true).await {
-            return;
+        if self.link.is_none() {
+            if !self.tries_again(&msg) {
+                self.dropped_while_lost += 1;
+                return;
+            }
+            if !self.open_or_lost(true).await {
+                return;
+            }
         }
         self.last_activity = Instant::now();
         if matches!(&msg, ClientMessage::RealtimeInput(r) if r.text.is_some() || r.activity_end.is_some())
@@ -385,6 +441,45 @@ impl Manager {
                 let _ = self.send(&msg).await;
             }
         }
+    }
+
+    async fn renew(&mut self) {
+        self.turn = None;
+        self.in_turn = false;
+        self.go_away_by = None;
+        if self.link.is_some() {
+            self.drop_link().await;
+            self.emit(Event::Closed);
+        }
+        if self.cfg.mode == Mode::Always {
+            self.open_or_lost(true).await;
+        }
+    }
+
+    /// Whether `msg` may try to reach the server again. Always, unless the
+    /// session gave up: then only something new does: a turn's start or a
+    /// typed text. The rest belongs to what was given up (the lost turn's
+    /// audio and end; a tool answer for a connection that is gone). Without
+    /// push-to-talk audio is how a turn starts, so audio tries again too,
+    /// but not sooner than the longest back-off wait after giving up.
+    fn tries_again(&self, msg: &ClientMessage) -> bool {
+        let Some(at) = self.gave_up else {
+            return true;
+        };
+        let ClientMessage::RealtimeInput(r) = msg else {
+            return false;
+        };
+        if r.activity_start.is_some() || r.text.is_some() {
+            return true;
+        }
+        let quiet = self.cfg.backoff.iter().max().copied().unwrap_or_default();
+        !self.cfg.push_to_talk && r.audio.is_some() && at.elapsed() >= quiet
+    }
+
+    /// Gives up on reaching the server for now.
+    fn give_up(&mut self, why: String) {
+        self.gave_up = Some(Instant::now());
+        self.emit(Event::Lost(why));
     }
 
     /// A push-to-talk message: kept with its turn, and sent so the current
@@ -623,6 +718,9 @@ impl Manager {
 
     /// Tries every back-off step; emits `Lost` if none works.
     async fn reconnect(&mut self, why: &str) -> bool {
+        if self.closing() {
+            return false;
+        }
         let mut last = why.to_owned();
         for (i, after) in self.cfg.backoff.clone().into_iter().enumerate() {
             self.emit(Event::Reconnecting {
@@ -630,14 +728,19 @@ impl Manager {
                 after,
                 why: last.clone(),
             });
-            tokio::time::sleep(after).await;
+            let closed = self.closed();
+            tokio::select! {
+                () = tokio::time::sleep(after) => {}
+                () = closed => return false,
+            }
             match self.connect_resuming().await {
                 Ok(()) => return true,
+                Err(_) if self.closing() => return false,
                 Err(e) => last = e.to_string(),
             }
         }
         tracing::error!("gave up reconnecting: {last}");
-        self.emit(Event::Lost(last));
+        self.give_up(last);
         false
     }
 
@@ -661,7 +764,7 @@ impl Manager {
                 true
             }
             Err(ConnectFail::Refused(e)) => {
-                self.emit(Event::Lost(e.to_string()));
+                self.give_up(e.to_string());
                 false
             }
             Err(ConnectFail::Network(e)) => self.reconnect(&e.to_string()).await,
@@ -702,8 +805,17 @@ impl Manager {
         }
     }
 
-    /// One connection: handshake, setup (with the handle), wait for setupComplete.
+    /// One connection: handshake, setup (with the handle), wait for
+    /// setupComplete; given up at once if the session closes meanwhile.
     async fn connect(&mut self) -> Result<Link, ConnectFail> {
+        let closed = self.closed();
+        tokio::select! {
+            r = self.open_link() => r,
+            () = closed => Err(ConnectFail::Network(VoiceError::Connect("the session closed".into()))),
+        }
+    }
+
+    async fn open_link(&mut self) -> Result<Link, ConnectFail> {
         let key = self.cfg.key.clone();
         let url = format!("{}?key={key}", self.cfg.endpoint);
         let (mut ws, _) = tokio::time::timeout(
@@ -810,6 +922,13 @@ impl Manager {
             };
             let _ = tx.send((id, LinkEvent::Ended(why)));
         });
+        if self.gave_up.take().is_some() {
+            tracing::info!(
+                dropped = self.dropped_while_lost,
+                "reached the server again; messages left from the outage were dropped"
+            );
+            self.dropped_while_lost = 0;
+        }
         Ok(Link { id, sink, reader })
     }
 

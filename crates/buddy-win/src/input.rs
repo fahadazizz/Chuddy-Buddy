@@ -14,6 +14,7 @@
 //!   pulls the cursor back from their hand. Input Buddy can't see itself
 //!   sending means the hooks are gone: Buddy stops rather than act blind.
 
+use crate::halt::Mark;
 use std::time::Duration;
 
 use buddy_core::{Chord, Modifiers};
@@ -51,6 +52,10 @@ pub enum InputError {
     NotInFront,
     #[error("that point is off every screen")]
     OffScreen,
+    #[error("Buddy was told to stop after {typed} of {total} characters")]
+    StoppedTyping { typed: usize, total: usize },
+    #[error("Buddy was told to stop; it let go of every button and key")]
+    Stopped,
 }
 
 /// How long the hooks get to see input Buddy sent.
@@ -166,12 +171,15 @@ impl Drop for Held {
 
 /// Types `text` into whatever has the focus in `window`, which must stay in
 /// front. Newlines and tabs are sent as the Enter and Tab keys.
-pub fn type_text(window: Handle, text: &str) -> Result<(), InputError> {
+pub fn type_text(window: Handle, text: &str, halt: Mark) -> Result<(), InputError> {
     let started = presence::now();
     let chars: Vec<char> = text.chars().filter(|&c| c != '\r').collect();
     let total = chars.len();
     for (n, chunk) in chars.chunks(CHUNK).enumerate() {
         let typed = (n * CHUNK).min(total);
+        if halt.stopped() {
+            return Err(InputError::StoppedTyping { typed, total });
+        }
         if presence::active_since(started) {
             return Err(InputError::PersonActive { typed, total });
         }
@@ -199,7 +207,10 @@ pub fn type_text(window: Handle, text: &str) -> Result<(), InputError> {
 }
 
 /// Presses `chord` (e.g. Ctrl+S) in `window`, which must be in front.
-pub fn press(window: Handle, chord: Chord) -> Result<(), InputError> {
+pub fn press(window: Handle, chord: Chord, halt: Mark) -> Result<(), InputError> {
+    if halt.stopped() {
+        return Err(InputError::Stopped);
+    }
     if !in_front(window) {
         return Err(InputError::FrontChanged { typed: 0, total: 1 });
     }
@@ -229,9 +240,9 @@ pub fn press(window: Handle, chord: Chord) -> Result<(), InputError> {
 /// the person's cursor: it is put back afterwards, unless they moved the
 /// mouse meanwhile (then it is theirs, and stays where they put it). The
 /// spot must show `window` itself, not something on top of it.
-pub fn click(window: Handle, at: buddy_core::Point) -> Result<(), InputError> {
+pub fn click(window: Handle, at: buddy_core::Point, halt: Mark) -> Result<(), InputError> {
     use crate::pointer::{Button, click_steps, gesture};
-    gesture(window, &[], &click_steps(at, Button::Left, 1, &[]))
+    gesture(window, &[], &click_steps(at, Button::Left, 1, &[]), halt)
 }
 
 #[cfg(test)]

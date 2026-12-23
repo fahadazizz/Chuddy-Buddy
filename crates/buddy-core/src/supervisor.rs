@@ -3,16 +3,23 @@
 //! starts a fresh generation, so work started afterwards is unaffected.
 //!
 //! `stop` is synchronous and lock-light: it runs on the hotkey thread and must
-//! return in microseconds.
+//! return in microseconds. Parts that hold things a token can't reach (the
+//! speaker's queued sound, actions mid-gesture) register a listener with
+//! [`Supervisor::on_stop`]; listeners run inside `stop`, after the tokens
+//! are cancelled, and must return as fast.
 
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
     Hotkey,
+    /// The spoken stop word, heard offline.
+    Word,
+    /// The voice model asked to stop (its `stop` tool).
+    Tool,
     Shutdown,
 }
 
@@ -22,11 +29,23 @@ pub struct StopRecord {
     pub at: Instant,
     /// The generation that was cancelled.
     pub generation: u64,
+    /// From `stop` being called to every listener having returned.
+    pub took: Duration,
 }
 
-#[derive(Debug)]
+type Listener = Arc<dyn Fn(StopReason) + Send + Sync>;
+
 pub struct Supervisor {
     inner: Mutex<Inner>,
+    listeners: Mutex<Vec<(&'static str, Listener)>>,
+}
+
+impl std::fmt::Debug for Supervisor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Supervisor")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -50,7 +69,17 @@ impl Supervisor {
                 generation: 0,
                 last_stop: None,
             }),
+            listeners: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Runs `f` on every stop, named `name` in the log. It must return in
+    /// microseconds (flag, flush, signal), never block.
+    pub fn on_stop(&self, name: &'static str, f: impl Fn(StopReason) + Send + Sync + 'static) {
+        self.listeners
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((name, Arc::new(f)));
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -71,19 +100,38 @@ impl Supervisor {
 
     /// Cancels all current work and returns what was recorded.
     pub fn stop(&self, reason: StopReason) -> StopRecord {
-        let mut inner = self.lock();
         let at = Instant::now();
+        let mut inner = self.lock();
         let old = std::mem::replace(&mut inner.current, CancellationToken::new());
+        let generation = inner.generation;
+        inner.generation += 1;
+        drop(inner);
+        old.cancel();
+        // A copy, so a listener may register another without deadlocking.
+        let listeners: Vec<(&'static str, Listener)> = self
+            .listeners
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        for (name, f) in listeners {
+            // One failing listener must not keep stop from the others.
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(reason))).is_err() {
+                tracing::error!(listener = name, "a stop listener panicked");
+            }
+        }
         let record = StopRecord {
             reason,
             at,
-            generation: inner.generation,
+            generation,
+            took: at.elapsed(),
         };
-        inner.generation += 1;
-        inner.last_stop = Some(record);
-        drop(inner);
-        old.cancel();
-        tracing::debug!(?reason, generation = record.generation, "stop");
+        self.lock().last_stop = Some(record);
+        tracing::debug!(
+            ?reason,
+            generation,
+            took_us = record.took.as_micros(),
+            "stop"
+        );
         record
     }
 
@@ -127,6 +175,38 @@ mod tests {
         let t = sup.token();
         sup.stop(StopReason::Hotkey);
         assert!(t.is_cancelled());
+    }
+
+    #[test]
+    fn every_listener_hears_every_stop_even_if_one_panics() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let sup = Supervisor::new();
+        let heard = Arc::new(AtomicU32::new(0));
+        let h = heard.clone();
+        sup.on_stop("panics", |_| panic!("broken listener"));
+        sup.on_stop("counts", move |r| {
+            assert_eq!(r, StopReason::Word);
+            h.fetch_add(1, Ordering::SeqCst);
+        });
+        let t = sup.token();
+        let rec = sup.stop(StopReason::Word);
+        assert!(
+            t.is_cancelled(),
+            "tokens are cancelled before listeners run"
+        );
+        assert_eq!(heard.load(Ordering::SeqCst), 1);
+        assert_eq!(rec.reason, StopReason::Word);
+        sup.stop(StopReason::Word);
+        assert_eq!(heard.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_listener_may_register_another_during_stop() {
+        let sup = Arc::new(Supervisor::new());
+        let s = sup.clone();
+        sup.on_stop("registers", move |_| s.on_stop("late", |_| {}));
+        sup.stop(StopReason::Hotkey);
+        sup.stop(StopReason::Hotkey);
     }
 
     #[tokio::test]

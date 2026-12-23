@@ -339,7 +339,13 @@ fn echo_from_speaker_to_microphone_is_measured() {
     for communications in [false, true, false, true] {
         let (_lb, lb) = loopback();
         let (mic, mf) = record(MicConfig {
-            processing: mode(communications),
+            // Buddy's own mode against voice-call processing (echo
+            // cancellation where the device offers it).
+            processing: if communications {
+                Processing::Communications
+            } else {
+                Processing::Speech
+            },
             ..MicConfig::default()
         });
         let spk = Speaker::start(SpeakerConfig {
@@ -397,7 +403,7 @@ fn echo_from_speaker_to_microphone_is_measured() {
             if communications {
                 "communications"
             } else {
-                "raw"
+                "speech (Buddy)"
             },
             dbfs(before),
             dbfs(after),
@@ -432,7 +438,11 @@ fn echo_from_speaker_to_microphone_is_measured() {
         let handled = rounds.iter().all(|r| r.2 == 1.0);
         println!(
             "{}: echo {} the background noise{}",
-            if c { "communications" } else { "raw" },
+            if c {
+                "communications"
+            } else {
+                "speech (Buddy)"
+            },
             if handled {
                 "stays below"
             } else {
@@ -456,7 +466,11 @@ fn echo_from_speaker_to_microphone_is_measured() {
         let followed = results.iter().filter(|r| r.0 == c && r.3 >= 0.3).count();
         println!(
             "{}: the microphone followed the speech in {followed} of {} rounds (corr {})",
-            if c { "communications" } else { "raw" },
+            if c {
+                "communications"
+            } else {
+                "speech (Buddy)"
+            },
             corrs.len(),
             corrs.join(", ")
         );
@@ -470,9 +484,14 @@ fn echo_from_speaker_to_microphone_is_measured() {
 #[test]
 #[ignore = "uses the real microphone; diagnostic"]
 fn microphone_background_second_by_second() {
-    for communications in [false, true] {
+    for processing in [
+        Processing::Speech,
+        Processing::Unprocessed,
+        Processing::Default,
+        Processing::Communications,
+    ] {
         let (mic, frames) = record(MicConfig {
-            processing: mode(communications),
+            processing,
             ..MicConfig::default()
         });
         let t0 = Instant::now();
@@ -491,10 +510,30 @@ fn microphone_background_second_by_second() {
                 )
             })
             .collect();
+        // Where the background's energy is: below ~300 Hz (hum, rumble) or
+        // above ~2 kHz (hiss), from 20 ms blocks after the start-up mute.
+        let settled: Vec<i16> = f
+            .iter()
+            .filter(|(fr, _)| fr.captured_at.saturating_duration_since(t0) > Duration::from_secs(1))
+            .flat_map(|(fr, _)| fr.pcm.iter().copied())
+            .collect();
+        let x: Vec<f64> = settled.iter().map(|&v| f64::from(v) / 32768.0).collect();
+        // A 16-tap moving average keeps < ~500 Hz; the first difference
+        // weighs high frequencies.
+        let low: Vec<f64> = x
+            .windows(16)
+            .map(|w| w.iter().sum::<f64>() / 16.0)
+            .collect();
+        let high: Vec<f64> = x.windows(2).map(|w| (w[1] - w[0]) / 2.0).collect();
+        let level =
+            |v: &[f64]| dbfs((v.iter().map(|a| a * a).sum::<f64>() / v.len().max(1) as f64).sqrt());
         println!(
-            "{} frames in 8 s; {stats:?}; device {:?}; breaks: {breaks:?}",
+            "\n{processing:?}: {} frames in 8 s; {stats:?}; device {:?}; breaks: {breaks:?}\n  all {:.1} dBFS, low (< ~500 Hz) {:.1} dBFS, high (first difference) {:.1} dBFS",
             f.len(),
-            info.device.name
+            info.device.name,
+            level(&x),
+            level(&low),
+            level(&high)
         );
         let line: Vec<String> = f
             .chunks(50)
@@ -516,12 +555,7 @@ fn microphone_background_second_by_second() {
             })
             .collect();
         println!(
-            "{}: per second p10/p50/p90 dBFS and peak sample: {}",
-            if communications {
-                "communications"
-            } else {
-                "raw"
-            },
+            "  per second p10/p50/p90 dBFS and peak sample: {}",
             line.join(" | ")
         );
     }
