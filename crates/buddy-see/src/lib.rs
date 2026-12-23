@@ -1,6 +1,7 @@
 //! What Buddy sees: one observation of the screen that combines pixels,
 //! UI Automation and OCR, with numbered controls a model can refer to.
 
+pub mod check;
 pub mod marks;
 pub mod select;
 

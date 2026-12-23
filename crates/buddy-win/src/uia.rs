@@ -202,7 +202,7 @@ fn text(b: &windows::core::BSTR) -> String {
 /// Invisible formatting characters some apps wrap text in (Explorer puts
 /// left-to-right marks around every date). They mean nothing to a reader and
 /// break exact matching, so they are removed; all visible text is kept as is.
-fn is_format_mark(c: char) -> bool {
+pub fn is_format_mark(c: char) -> bool {
     matches!(
         c,
         '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'

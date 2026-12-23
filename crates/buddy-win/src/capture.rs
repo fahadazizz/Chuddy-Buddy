@@ -5,6 +5,7 @@
 //! mouse pointer is left out. The Direct3D device lives on the capture worker
 //! thread and is reused between captures.
 
+use std::collections::HashMap;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -118,9 +119,18 @@ struct Device {
     d3d: ID3D11Device,
     context: ID3D11DeviceContext,
     winrt: IDirect3DDevice,
-    /// Last: leaves the apartment after the WinRT device is released.
+    /// Capture items by monitor handle. Creating one took ~62 ms of each
+    /// ~100 ms capture (stage_timings_of_a_capture); an item stays valid while
+    /// its monitor does. Any failure evicts it, so a monitor that went away or
+    /// changed gets a fresh item.
+    items: HashMap<isize, GraphicsCaptureItem>,
+    /// Last: leaves the apartment after the WinRT objects are released.
     _com: Mta,
 }
+
+/// More cached monitors than any desk has: stale handles from monitors that
+/// were unplugged and replugged are cleared rather than kept forever.
+const MAX_CACHED_ITEMS: usize = 8;
 
 fn create_device() -> Result<Device, String> {
     // WinRT capture objects live in the multithreaded apartment; join it
@@ -158,6 +168,7 @@ fn create_device() -> Result<Device, String> {
                     d3d,
                     context,
                     winrt,
+                    items: HashMap::new(),
                     _com: com,
                 });
             }
@@ -168,10 +179,52 @@ fn create_device() -> Result<Device, String> {
     Err(format!("can't create a Direct3D device: {last}"))
 }
 
-fn grab(dev: &Device, monitor: &Monitor, wait: Duration) -> Result<Frame, CaptureError> {
+fn new_item(monitor: &Monitor) -> Result<GraphicsCaptureItem, CaptureError> {
     let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
     // SAFETY: the handle came from EnumDisplayMonitors; Windows rejects a stale one.
-    let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor.handle.hmonitor())? };
+    Ok(unsafe { interop.CreateForMonitor(monitor.handle.hmonitor())? })
+}
+
+/// One fresh frame of `monitor`, reusing its capture item when there is one.
+fn grab(dev: &mut Device, monitor: &Monitor, wait: Duration) -> Result<Frame, CaptureError> {
+    let key = monitor.handle.0;
+    let cached = dev.items.get(&key).cloned();
+    let reused = cached.is_some();
+    let item = match cached {
+        Some(item) => item,
+        None => new_item(monitor)?,
+    };
+    let result = match grab_with(dev, &item, monitor, wait) {
+        Ok(frame) => Ok((frame, item)),
+        Err(e) => {
+            dev.items.remove(&key);
+            // A reused item may belong to a monitor that changed or went away:
+            // one try with a fresh item tells that apart from a real failure.
+            // Not after a frame timeout, whose wait is already spent.
+            if reused && !matches!(e, CaptureError::NoFrame(_)) {
+                let fresh = new_item(monitor)?;
+                grab_with(dev, &fresh, monitor, wait).map(|frame| (frame, fresh))
+            } else {
+                Err(e)
+            }
+        }
+    };
+    let (frame, item) = result?;
+    if dev.items.len() >= MAX_CACHED_ITEMS && !dev.items.contains_key(&key) {
+        dev.items.clear();
+    }
+    dev.items.insert(key, item);
+    Ok(frame)
+}
+
+/// Captures one frame through `item`: a new frame pool and session each time,
+/// so the frame is always composed after this call began.
+fn grab_with(
+    dev: &Device,
+    item: &GraphicsCaptureItem,
+    monitor: &Monitor,
+    wait: Duration,
+) -> Result<Frame, CaptureError> {
     let size = item.Size()?;
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
         &dev.winrt,
@@ -184,7 +237,7 @@ fn grab(dev: &Device, monitor: &Monitor, wait: Duration) -> Result<Frame, Captur
         let _ = tx.try_send(());
         Ok(())
     }))?;
-    let session = pool.CreateCaptureSession(&item)?;
+    let session = pool.CreateCaptureSession(item)?;
     let _ = session.SetIsCursorCaptureEnabled(false);
     // Not available on older Windows 10; the yellow border then shows briefly.
     let _ = session.SetIsBorderRequired(false);

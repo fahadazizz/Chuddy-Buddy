@@ -13,7 +13,7 @@ pub use capture::{CaptureError, Capturer, Frame};
 pub use display::{Handle, Monitor, WindowInfo, foreground_window, monitors, window_info};
 pub use hotkey::{HotkeyError, HotkeyThread, StopPress};
 pub use ocr::{Filter, OcrError, OcrLine, OcrWord, Prep, Reader};
-pub use uia::{Actions, Automation, UiNode, UiTree, UiaError};
+pub use uia::{Actions, Automation, UiNode, UiTree, UiaError, is_format_mark};
 pub use worker::WorkerError;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};

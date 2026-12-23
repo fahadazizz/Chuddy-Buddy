@@ -208,6 +208,7 @@ async fn look_at(
     tokio::time::sleep(Duration::from_millis(800)).await; // let it draw
     let mut last = None;
     let mut samples = Vec::new();
+    let mut problems_seen: Vec<String> = Vec::new();
     for i in 0..6 {
         let obs = eyes.look(Options::default()).await.expect("look");
         let t = &obs.timings;
@@ -228,6 +229,9 @@ async fn look_at(
                 format!(" | warnings: {:?}", obs.warnings)
             }
         );
+        for p in buddy_see::check::problems(&obs) {
+            problems_seen.push(format!("look {}: {p}", i + 1));
+        }
         let s = Sample {
             capture: t.capture_ms,
             uia: t.uia_ms,
@@ -273,7 +277,15 @@ async fn look_at(
     for m in &r.missing {
         eprintln!("    MISSING {m}");
     }
-    let mut problems: Vec<String> = r.missing.iter().map(|m| format!("{name}: {m}")).collect();
+    for p in &problems_seen {
+        eprintln!("    RULE BROKEN {p}");
+    }
+    let mut problems: Vec<String> = r
+        .missing
+        .iter()
+        .chain(&problems_seen)
+        .map(|m| format!("{name}: {m}"))
+        .collect();
     if r.outside > 0 {
         problems.push(format!("{name}: {} controls outside the window", r.outside));
     }
@@ -502,4 +514,108 @@ async fn eyes_on_real_apps() {
     );
     eprintln!("pictures in {}", out.display());
     assert!(problems.is_empty(), "problems:\n{}", problems.join("\n"));
+}
+
+/// Every window the person has open, checked against the rules that hold for
+/// any app (buddy_see::check). Brings each to the front in turn and puts the
+/// original front window back at the end. What was seen stays in
+/// target/tmp/sweep (git-ignored).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "brings every open window to the front in turn"]
+async fn every_open_window_passes_the_universal_checks() {
+    assert!(buddy_win::ensure_per_monitor_v2());
+    let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/sweep");
+    let _ = std::fs::remove_dir_all(&out);
+    let before = buddy_win::foreground_window();
+    let windows: Vec<Top> = top_windows()
+        .into_iter()
+        .filter(|w| {
+            let info = buddy_win::window_info(buddy_win::Handle(w.hwnd));
+            !w.title.is_empty()
+                && info.visible
+                && !info.minimized
+                && !info.cloaked
+                && info.rect.w >= 120
+                && info.rect.h >= 80
+                && !matches!(w.class.as_str(), "Progman" | "Shell_TrayWnd" | "WorkerW")
+        })
+        .collect();
+    eprintln!("{} windows to check", windows.len());
+    let eyes = Eyes::new();
+    let mut failures = Vec::new();
+    for (n, w) in windows.iter().enumerate() {
+        let info = buddy_win::window_info(buddy_win::Handle(w.hwnd));
+        let process = info.process.clone().unwrap_or_default();
+        let front = {
+            let h = HWND(w.hwnd as *mut _);
+            let t = Instant::now();
+            loop {
+                // SAFETY: plain calls on a live top-level window.
+                let ok = unsafe {
+                    let _ = SetForegroundWindow(h);
+                    GetForegroundWindow() == h
+                };
+                if ok || t.elapsed() > Duration::from_secs(2) {
+                    break ok;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        if !front {
+            eprintln!(
+                "[{n}] {process} ({}): could not be brought to the front, skipped",
+                w.class
+            );
+            continue;
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let mut worst = Vec::new();
+        let mut last = None;
+        for _ in 0..2 {
+            let obs = eyes.look(Options::default()).await.expect("look");
+            worst.extend(buddy_see::check::problems(&obs));
+            last = Some(obs);
+        }
+        let obs = last.unwrap();
+        let t = &obs.timings;
+        eprintln!(
+            "[{n}] {process} ({}, {}): {} controls, {} app texts, {} OCR lines, look {:.0} ms (uia {:.0}){}",
+            w.class,
+            obs.window
+                .as_ref()
+                .map(|w| format!("{}x{}", w.rect.w, w.rect.h))
+                .unwrap_or_default(),
+            obs.elements.len(),
+            obs.app_texts.len(),
+            obs.ocr_texts.len(),
+            t.total_ms,
+            t.uia_ms,
+            if obs.warnings.is_empty() {
+                String::new()
+            } else {
+                format!(" | warnings: {:?}", obs.warnings)
+            }
+        );
+        worst.sort();
+        worst.dedup();
+        for p in &worst {
+            eprintln!("    RULE BROKEN {p}");
+            failures.push(format!("{process} ({}): {p}", w.class));
+        }
+        let dir = out.join(format!("{n:02}-{}", process.replace(".exe", "")));
+        std::fs::create_dir_all(&dir).unwrap();
+        marks::render(&obs.frame, &obs.elements, obs.monitor.scale())
+            .save(dir.join("marks.png"))
+            .unwrap();
+        std::fs::write(dir.join("describe.txt"), obs.describe()).unwrap();
+    }
+    if let Some(b) = before {
+        // SAFETY: as above.
+        let _ = unsafe { SetForegroundWindow(HWND(b.handle.0 as *mut _)) };
+    }
+    assert!(
+        failures.is_empty(),
+        "rules broken:\n{}",
+        failures.join("\n")
+    );
 }

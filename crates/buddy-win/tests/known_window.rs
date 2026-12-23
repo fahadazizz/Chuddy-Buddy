@@ -5,6 +5,8 @@
 //! - UI Automation rectangles equal the real window rectangles, to the pixel.
 //! - In the captured frame, the 1 px ring just outside each control is the
 //!   magenta background and the ring just inside is not: boxes are exact.
+//! - Every capture shows the screen as it is now: reused capture items never
+//!   hand back an old picture.
 //! - OCR reads known 9 pt and 12 pt labels; accuracy per upscale is printed
 //!   through the real capture path; `Prep::SCREEN` must reach 95 % of
 //!   characters. (UI Automation reads the same labels exactly; see above.)
@@ -16,17 +18,20 @@ use std::time::{Duration, Instant};
 use buddy_core::{Point, Rect, Role};
 use buddy_win::{Automation, Capturer, Frame, Handle, Reader, monitors};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
-    FF_DONTCARE, FW_NORMAL, OUT_DEFAULT_PRECIS, UpdateWindow,
+    DeleteObject, FF_DONTCARE, FW_NORMAL, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS,
+    UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowRect, MSG, PostThreadMessageW, RegisterClassW, SW_SHOWNOACTIVATE, SendMessageW,
-    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT, WM_SETFONT, WNDCLASSW,
-    WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GCLP_HBRBACKGROUND, GetMessageW, GetWindowRect, MSG, PostThreadMessageW, RegisterClassW,
+    SW_SHOWNOACTIVATE, SendMessageW, SetClassLongPtrW, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT, WM_SETFONT, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, w};
 
@@ -411,5 +416,61 @@ async fn ocr_reads_known_labels() {
         screen >= 0.95,
         "Prep::SCREEN read only {:.1} %",
         screen * 100.0
+    );
+}
+
+/// Reusing capture items must never return an old picture. After each change
+/// of the window's colour is on screen (painted, then DwmFlush), the very next
+/// capture must show it: no retries, so a stale frame can't hide.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_capture_shows_the_screen_as_it_is_now() {
+    let _screen = SCREEN.lock().await;
+    assert!(buddy_win::ensure_per_monitor_v2());
+    let (origin, dpi) = place();
+    let window = open(origin, dpi);
+    let capturer = Capturer::new();
+    frame_showing(&capturer, &window).await;
+    let monitor = monitors()
+        .into_iter()
+        .find(|m| m.rect.contains_rect(window.rect))
+        .unwrap();
+    let probe = Point {
+        x: window.rect.x + 5,
+        y: window.rect.bottom() - 5,
+    };
+    let h = HWND(window.hwnd as *mut _);
+    // COLORREF is 0x00BBGGRR; frames are BGRA. Ends on magenta, which the
+    // other tests in this file expect.
+    let colours = [
+        (0x0000_FF00u32, [0u8, 255, 0]),
+        (0x00FF_00FF, [255, 0, 255]),
+    ];
+    let mut times = Vec::new();
+    for round in 0..20 {
+        let (colour, bgr) = colours[round % 2];
+        // SAFETY: plain calls on our own test window; the window's thread does
+        // the painting (UpdateWindow sends it WM_PAINT and waits).
+        unsafe {
+            let brush = CreateSolidBrush(COLORREF(colour));
+            let old = SetClassLongPtrW(h, GCLP_HBRBACKGROUND, brush.0 as isize);
+            let _ = DeleteObject(HGDIOBJ(old as *mut _));
+            let _ = InvalidateRect(Some(h), None, true);
+            let _ = UpdateWindow(h);
+            DwmFlush().unwrap();
+        }
+        let t = Instant::now();
+        let frame = capturer.monitor(&monitor).await.unwrap();
+        times.push(t.elapsed());
+        let p = frame.pixel_at(probe).unwrap();
+        let same = p[..3].iter().zip(bgr).all(|(a, b)| a.abs_diff(b) <= 8);
+        assert!(
+            same,
+            "round {round}: the capture showed {p:?}, the screen showed {bgr:?}"
+        );
+    }
+    times.sort();
+    eprintln!(
+        "20 captures, each fresh; median {:?}, slowest {:?}",
+        times[10], times[19]
     );
 }
