@@ -115,7 +115,13 @@ enum KeyAction {
 #[derive(Debug, Subcommand)]
 enum VoiceAction {
     /// Connect, set up the model, ask for one spoken word, and report timings.
-    Probe,
+    Probe {
+        /// Also play the reply on the speaker (checked on Windows' output).
+        #[arg(long)]
+        play: bool,
+    },
+    /// Check the microphone: stay quiet, then speak; hear back what Buddy heard.
+    MicTest,
     /// Check that a conversation survives a closed connection: tell Gemini a
     /// word, let the connection close, reconnect and ask for it (2 connections).
     Check,
@@ -207,7 +213,8 @@ fn main() -> ExitCode {
             };
             match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
                 Ok(usage) => match action {
-                    VoiceAction::Probe => voice::probe(&voice.model, &usage),
+                    VoiceAction::Probe { play } => voice::probe(&voice.model, &usage, play),
+                    VoiceAction::MicTest => voice::mic_test(),
                     VoiceAction::Check => voice::check(&voice.model, &usage),
                 },
                 Err(e) => fail(exit::OTHER, &e),

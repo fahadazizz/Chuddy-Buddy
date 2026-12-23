@@ -107,7 +107,7 @@ fn key_and_runtime() -> Option<(secret::Secret, tokio::runtime::Runtime)> {
     }
 }
 
-pub fn probe(model: &str, usage_file: &Path) -> ExitCode {
+pub fn probe(model: &str, usage_file: &Path, play: bool) -> ExitCode {
     let Some((key, rt)) = key_and_runtime() else {
         return ExitCode::FAILURE;
     };
@@ -137,6 +137,18 @@ pub fn probe(model: &str, usage_file: &Path) -> ExitCode {
             );
             if r.first_audio.is_none() {
                 eprintln!("buddy: connected, but no audio came back");
+                return ExitCode::FAILURE;
+            }
+            println!("  audio format     {}", r.audio_mime);
+            if !r.audio_mime.contains("rate=24000") {
+                eprintln!(
+                    "buddy: Gemini labelled its audio {:?}; Buddy plays 24 kHz",
+                    r.audio_mime
+                );
+                return ExitCode::FAILURE;
+            }
+            if play && let Err(e) = play_checked(&r.audio) {
+                eprintln!("buddy: {e}");
                 return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS
@@ -276,6 +288,194 @@ pub fn check(model: &str, usage_file: &Path) -> ExitCode {
         Err(e) => {
             eprintln!("buddy: {e}");
             println!("  connections today ({model}, UTC day): {today}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+type Frames = std::sync::Arc<std::sync::Mutex<Vec<buddy_win::audio::MicFrame>>>;
+
+fn recorder(
+    cfg: buddy_win::audio::MicConfig,
+) -> Result<(buddy_win::audio::Mic, Frames), buddy_win::audio::AudioError> {
+    let frames: Frames = Default::default();
+    let f = frames.clone();
+    let mic = buddy_win::audio::Mic::start(cfg, move |fr| f.lock().unwrap().push(fr))?;
+    Ok((mic, frames))
+}
+
+/// Plays 24 kHz audio and checks on Windows' output (loopback) that all of it sounded.
+fn play_checked(audio: &[u8]) -> Result<(), String> {
+    use buddy_win::audio::signal::{dbfs, rms};
+    use buddy_win::audio::{MicConfig, Source, Speaker, SpeakerConfig};
+    use std::time::{Duration, Instant};
+
+    let (_lb, frames) = recorder(MicConfig {
+        source: Source::Loopback,
+        communications: false,
+        ..MicConfig::default()
+    })
+    .map_err(|e| e.to_string())?;
+    let spk = Speaker::start(SpeakerConfig::default()).map_err(|e| e.to_string())?;
+    let secs = audio.len() as f64 / 48_000.0;
+    let t = Instant::now();
+    spk.play_bytes(audio);
+    std::thread::sleep(Duration::from_millis(100));
+    while !spk.pending().is_zero() && t.elapsed() < Duration::from_secs_f64(secs + 3.0) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    let f = frames.lock().unwrap();
+    let loud: Vec<_> = f
+        .iter()
+        .filter(|fr| fr.captured_at >= t && dbfs(rms(&fr.pcm)) > -55.0)
+        .collect();
+    let (Some(a), Some(b)) = (loud.first(), loud.last()) else {
+        return Err("nothing reached the speaker".into());
+    };
+    let heard = (b.captured_at - a.captured_at).as_secs_f64() + 0.02;
+    // The same measure on what Gemini sent: its audible span, in 20 ms blocks.
+    let pcm: Vec<i16> = audio
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| i16::from_le_bytes(*c))
+        .collect();
+    let blocks: Vec<bool> = pcm.chunks(480).map(|c| dbfs(rms(c)) > -55.0).collect();
+    let sent = match (
+        blocks.iter().position(|&x| x),
+        blocks.iter().rposition(|&x| x),
+    ) {
+        (Some(a), Some(b)) => (b - a + 1) as f64 * 0.02,
+        _ => 0.0,
+    };
+    println!(
+        "  played           {heard:.2} s audible on the output, {sent:.2} s audible in the {secs:.2} s Gemini sent; on {} (checked on Windows' output), starting {:.0} ms after it was queued; {:?}",
+        spk.info().device.name,
+        (a.captured_at - t).as_secs_f64() * 1000.0,
+        spk.stats()
+    );
+    // Block edges differ by at most one block at each end.
+    if (heard - sent).abs() > 0.045 {
+        return Err(format!(
+            "the reply sounded for {heard:.2} s, but {sent:.2} s of it is audible"
+        ));
+    }
+    Ok(())
+}
+
+/// `buddy voice mic-test`: background, then speech, then play it back.
+pub fn mic_test() -> ExitCode {
+    use buddy_win::audio::signal::{dbfs, quantile, rms, tone};
+    use buddy_win::audio::{MicConfig, Speaker, SpeakerConfig};
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    let (mic, frames) = match recorder(MicConfig::default()) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("buddy: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let info = mic.info();
+    println!(
+        "Microphone: {} (Windows communications processing; echo cancellation {})",
+        info.device.name,
+        if info.echo.on {
+            "on"
+        } else if info.echo.offered {
+            "offered but off"
+        } else {
+            "not offered by this device"
+        }
+    );
+    println!("Stay quiet for 3 seconds...");
+    std::thread::sleep(Duration::from_secs(3));
+    let beep = Speaker::start(SpeakerConfig::default());
+    if let Ok(b) = &beep {
+        b.play(&tone(24_000, 880.0, 0.15, 0.1));
+    }
+    println!(
+        "Now say a sentence, for example \"Buddy, what's on my calendar tomorrow?\" (5 seconds)"
+    );
+    let t_talk = Instant::now();
+    std::thread::sleep(Duration::from_secs(5));
+    let stats = mic.stats();
+    drop(mic);
+    let f = frames.lock().unwrap();
+    let within = |from: Instant, to: Instant| -> Vec<&buddy_win::audio::MicFrame> {
+        f.iter()
+            .filter(|fr| fr.captured_at >= from && fr.captured_at < to)
+            .collect()
+    };
+    // The first second is skipped: some drivers keep a new stream silent briefly.
+    let quiet = within(start + Duration::from_secs(1), t_talk);
+    let talk = within(
+        t_talk + Duration::from_millis(300),
+        t_talk + Duration::from_secs(5),
+    );
+    let level = |v: &[&buddy_win::audio::MicFrame], q: f64| {
+        quantile(&v.iter().map(|fr| rms(&fr.pcm)).collect::<Vec<_>>(), q)
+    };
+    let floor = dbfs(level(&quiet, 0.5));
+    let speech = dbfs(level(&talk, 0.9));
+    let samples: Vec<i16> = talk.iter().flat_map(|fr| fr.pcm.iter().copied()).collect();
+    let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+    let clipped = samples
+        .iter()
+        .filter(|s| s.unsigned_abs() >= 32_700)
+        .count();
+    println!("  background       {floor:.1} dBFS");
+    println!(
+        "  your speech      {speech:.1} dBFS (loud parts), peak {:.1} dBFS",
+        dbfs(f64::from(peak) / 32768.0)
+    );
+    println!("  clipped samples  {clipped}");
+    println!(
+        "  frames           {} ({} of digital silence, {} gaps)",
+        stats.frames, stats.zero_frames, stats.gaps
+    );
+    let verdict: Result<String, String> = if stats.frames > 0
+        && stats.zero_frames * 10 >= stats.frames * 9
+    {
+        Err("the microphone sends only digital silence: it is muted (keyboard mute key, Sound settings) or the wrong input is selected".into())
+    } else if speech - floor < 10.0 {
+        Err(format!(
+            "Buddy barely hears you ({:.1} dB above the background): check Sound settings > Input is the mic you talk into, that it isn't muted, and its level",
+            speech - floor
+        ))
+    } else if clipped * 1000 > samples.len() {
+        Err("too loud: your voice is clipped; lower the input level in Sound settings".into())
+    } else if speech < -45.0 {
+        Err("quiet: raise the input level in Sound settings".into())
+    } else {
+        Ok(format!(
+            "Buddy hears you clearly: your speech is {:.1} dB above the background",
+            speech - floor
+        ))
+    };
+    if !samples.is_empty()
+        && let Ok(spk) = Speaker::start(SpeakerConfig {
+            rate: 16_000,
+            ..SpeakerConfig::default()
+        })
+    {
+        println!("Playing back what Buddy heard...");
+        spk.play(&samples);
+        let t = Instant::now();
+        std::thread::sleep(Duration::from_millis(100));
+        while !spk.pending().is_zero() && t.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    match verdict {
+        Ok(m) => {
+            println!("OK: {m}.");
+            ExitCode::SUCCESS
+        }
+        Err(m) => {
+            eprintln!("PROBLEM: {m}.");
             ExitCode::FAILURE
         }
     }

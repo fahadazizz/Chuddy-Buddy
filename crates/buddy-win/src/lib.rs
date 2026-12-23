@@ -2,6 +2,7 @@
 //! place and each block states why it is sound.
 
 pub mod act;
+pub mod audio;
 pub mod capture;
 mod com;
 pub mod display;

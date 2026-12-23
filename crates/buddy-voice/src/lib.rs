@@ -47,6 +47,10 @@ pub struct ProbeReport {
     pub turn: Duration,
     /// Seconds of 24 kHz 16-bit mono audio received.
     pub audio_seconds: f64,
+    /// The audio itself, as Gemini sent it (little-endian 16-bit PCM).
+    pub audio: Vec<u8>,
+    /// Its MIME type as Gemini labelled it, e.g. "audio/pcm;rate=24000".
+    pub audio_mime: String,
     /// What the model said, from its own transcription.
     pub said: String,
     pub total_tokens: Option<u64>,
@@ -103,7 +107,8 @@ pub async fn probe(model: &str, key: &str, usage_file: &Path) -> Result<ProbeRep
     .await
     .map_err(|e| VoiceError::Connect(redact(&e.to_string(), key)))?;
     let mut first_audio = None;
-    let mut bytes = 0usize;
+    let mut audio = Vec::new();
+    let mut audio_mime = String::new();
     let mut said = String::new();
     let mut total_tokens = None;
     loop {
@@ -118,7 +123,13 @@ pub async fn probe(model: &str, key: &str, usage_file: &Path) -> Result<ProbeRep
         for p in c.model_turn.map(|t| t.parts).unwrap_or_default() {
             if let Some(b) = p.inline_data {
                 first_audio.get_or_insert_with(|| t2.elapsed());
-                bytes += protocol::decoded_len(&b.data);
+                if audio_mime.is_empty() {
+                    audio_mime.clone_from(&b.mime_type);
+                }
+                audio.extend(
+                    b.decode()
+                        .ok_or_else(|| VoiceError::Protocol("audio that is not base64".into()))?,
+                );
             }
         }
         if c.turn_complete {
@@ -133,7 +144,9 @@ pub async fn probe(model: &str, key: &str, usage_file: &Path) -> Result<ProbeRep
         setup,
         first_audio,
         turn,
-        audio_seconds: bytes as f64 / 48_000.0,
+        audio_seconds: audio.len() as f64 / 48_000.0,
+        audio,
+        audio_mime,
         said: said.trim().to_owned(),
         total_tokens,
         requests_today,
