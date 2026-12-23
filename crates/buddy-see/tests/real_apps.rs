@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use buddy_see::{Eyes, Observation, Options, marks};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 mod common;
 use common::{Top, bring_to_front, close, top_windows, wait_for};
@@ -603,12 +603,13 @@ async fn every_open_window_passes_the_universal_checks() {
         let front = {
             let h = HWND(w.hwnd as *mut _);
             let t = Instant::now();
+            // The way Buddy itself brings a window forward (UI Automation):
+            // Windows' foreground lock often refuses SetForegroundWindow.
+            let automation = buddy_win::Automation::new();
             loop {
-                // SAFETY: plain calls on a live top-level window.
-                let ok = unsafe {
-                    let _ = SetForegroundWindow(h);
-                    GetForegroundWindow() == h
-                };
+                let _ = automation.bring_to_front(buddy_win::Handle(w.hwnd)).await;
+                // SAFETY: plain query.
+                let ok = unsafe { GetForegroundWindow() } == h;
                 if ok || t.elapsed() > Duration::from_secs(2) {
                     break ok;
                 }
@@ -664,8 +665,8 @@ async fn every_open_window_passes_the_universal_checks() {
         std::fs::write(dir.join("describe.txt"), obs.describe()).unwrap();
     }
     if let Some(b) = before {
-        // SAFETY: as above.
-        let _ = unsafe { SetForegroundWindow(HWND(b.handle.0 as *mut _)) };
+        // Give the person back the window they had in front.
+        let _ = buddy_win::Automation::new().bring_to_front(b.handle).await;
     }
     assert!(
         failures.is_empty(),
