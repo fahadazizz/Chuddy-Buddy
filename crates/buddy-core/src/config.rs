@@ -25,6 +25,12 @@ level = "info"
 # knows: a program's file name ("MyBank.exe") or words in a window's title
 # ("Online Banking"). They are blacked out in every picture Buddy takes.
 private = []
+
+[voice]
+# The Gemini Live model. gemini-4-live has no daily request limit on the free
+# tier; gemini-live-1 allows 20 connections a day there. `buddy voice probe`
+# checks that the model answers.
+model = "gemini-4-live"
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -33,6 +39,39 @@ pub struct Config {
     pub hotkeys: Hotkeys,
     pub log: Log,
     pub privacy: Privacy,
+    pub voice: Voice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Voice {
+    /// A Gemini Live model ID, without the "models/" prefix.
+    #[serde(deserialize_with = "model_id")]
+    pub model: String,
+}
+
+impl Default for Voice {
+    fn default() -> Self {
+        Self {
+            model: "gemini-4-live".into(),
+        }
+    }
+}
+
+fn model_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    use serde::de::Error;
+    let m = String::deserialize(d)?;
+    let ok = !m.is_empty()
+        && m.len() <= 80
+        && m.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._".contains(c));
+    if ok {
+        Ok(m)
+    } else {
+        Err(D::Error::custom(format!(
+            "{m:?} is not a model ID (letters, digits, '-', '.', '_'; e.g. \"gemini-4-live\")"
+        )))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -172,6 +211,8 @@ mod tests {
             "[hotkeys]\nstop = \"Shift+A\"\n",
             "[hotkeys]\nstop = 5\n",
             "[log]\nlevel = \"loud\"\n",
+            "[voice]\nmodel = \"\"\n",
+            "[voice]\nmodel = \"models/gemini x\"\n",
             "not toml at all = = =",
         ] {
             let err = parse(bad).unwrap_err();

@@ -13,6 +13,7 @@ path = "src/main.rs"
 anyhow = "1.0.105"
 buddy-core = { version = "0.1.0", path = "../buddy-core" }
 buddy-see = { version = "0.1.0", path = "../buddy-see" }
+buddy-voice = { version = "0.1.0", path = "../buddy-voice" }
 buddy-win = { version = "0.1.0", path = "../buddy-win" }
 clap = { version = "4.6.10", features = ["derive"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }

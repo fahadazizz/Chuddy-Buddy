@@ -11,6 +11,7 @@ pub mod input;
 pub mod ocr;
 pub mod pointer;
 pub mod presence;
+pub mod secret;
 pub mod touch;
 pub mod uia;
 pub mod worker;

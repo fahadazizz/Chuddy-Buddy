@@ -5,6 +5,7 @@
 mod helper;
 mod logging;
 mod see;
+mod voice;
 mod watch;
 
 use std::path::{Path, PathBuf};
@@ -65,6 +66,16 @@ enum Command {
         #[arg(long)]
         no_ocr: bool,
     },
+    /// Store, check or remove an API key (kept in Windows Credential Manager).
+    Key {
+        #[command(subcommand)]
+        action: KeyAction,
+    },
+    /// Voice: check the link to Gemini Live.
+    Voice {
+        #[command(subcommand)]
+        action: VoiceAction,
+    },
     /// Buddy's copy for administrator windows: Buddy starts it, with the
     /// person's approval, for one task. Not for people to run.
     #[command(hide = true)]
@@ -89,6 +100,22 @@ enum Command {
         #[arg(long)]
         close: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum KeyAction {
+    /// Type the key once (hidden); it is stored for this Windows user.
+    Set { service: voice::Service },
+    /// Say whether a key is stored (never shows it).
+    Status { service: voice::Service },
+    /// Remove the stored key.
+    Delete { service: voice::Service },
+}
+
+#[derive(Debug, Subcommand)]
+enum VoiceAction {
+    /// Connect, set up the model, ask for one spoken word, and report timings.
+    Probe,
 }
 
 /// Distinct exit codes so scripts can tell failures apart.
@@ -164,6 +191,24 @@ fn main() -> ExitCode {
             helper::run(&pipe, parent, only, &config.privacy.private)
         }
         Command::HandsRelay => helper::relay(),
+        Command::Key { action } => match action {
+            KeyAction::Set { service } => voice::key_set(service),
+            KeyAction::Status { service } => voice::key_status(service),
+            KeyAction::Delete { service } => voice::key_delete(service),
+        },
+        Command::Voice {
+            action: VoiceAction::Probe,
+        } => {
+            let model = match Config::load(&config_path) {
+                Ok(c) => c.voice.model,
+                Err(ConfigError::NotFound(_)) => Config::default().voice.model,
+                Err(e) => return fail(exit::BAD_CONFIG, &e),
+            };
+            match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
+                Ok(usage) => voice::probe(&model, &usage),
+                Err(e) => fail(exit::OTHER, &e),
+            }
+        }
         Command::AdminCheck { close } => helper::admin_check(close),
         Command::Run { simulate_load } => {
             let log_dir = match cli
