@@ -172,6 +172,7 @@ Workspace crates (as built; updated 2026-12-23):
       - **Built-in speakers not measured.** Echo through the laptop's own speakers and mic still needs a run with the headset unplugged. Until it is done, conversation mode (server VAD) stays allowed only with headphones.
       - The mic offers Windows no echo cancellation effect, and takes no echo reference. Communications processing gates noise to digital silence at times, so "digital silence" alone doesn't mean muted; `buddy voice mic-test` judges sustained sound over the background instead.
       - Device switching is tested by forcing a reopen; a real headset unplug/plug still needs a check by hand.
+      - **Your voice, `buddy voice mic-test` (you speaking, 2026-12-24):** speech −27.6 dBFS in its loud parts, peak −14.0 dBFS, 23.2 dB above the background (−50.8 dBFS), nothing clipped, 0 gaps: a healthy level with headroom. Step 4 is done except the built-in-speaker echo run and the real unplug/plug check above.
   - *Build order:*
     1. key and probe: `buddy key set gemini` (typed without echo, stored in Credential Manager), `buddy voice probe` (connect, setup, report model, latency and today's request count);
     2. Live transport (`buddy-voice` crate): every client and server message typed; unknown fields ignored; logged without audio or key;
