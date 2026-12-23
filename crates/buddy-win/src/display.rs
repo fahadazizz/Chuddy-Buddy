@@ -17,8 +17,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    InternalGetWindowText, IsIconic, IsWindowVisible,
 };
 use windows::core::BOOL;
 
@@ -145,9 +145,12 @@ pub fn window_info(handle: Handle) -> WindowInfo {
     // SAFETY: every call below only reads properties of `hwnd`; Windows
     // validates the handle and fails cleanly if it is stale.
     unsafe {
-        let len = GetWindowTextLengthW(hwnd).clamp(0, 1024) as usize;
-        let mut title = vec![0u16; len + 1];
-        let n = GetWindowTextW(hwnd, &mut title).max(0) as usize;
+        // InternalGetWindowText never sends the window a message. GetWindowText
+        // sends WM_GETTEXT to windows of this process and waits with no limit,
+        // so a hung window of Buddy's own would hang every look
+        // (tests/frozen_app.rs in buddy-see).
+        let mut title = vec![0u16; 1024];
+        let n = InternalGetWindowText(hwnd, &mut title).max(0) as usize;
         let mut class = [0u16; 256];
         let c = GetClassNameW(hwnd, &mut class).max(0) as usize;
         let mut pid = 0;

@@ -138,6 +138,17 @@ fn is_ancestor(nodes: &[UiNode], ancestor: usize, mut of: usize) -> bool {
     false
 }
 
+fn inside_named_text(nodes: &[UiNode], mut i: usize) -> bool {
+    while let Some(p) = nodes[i].parent {
+        i = p as usize;
+        let n = &nodes[i];
+        if matches!(n.role, Role::Text | Role::Header) && !n.name.trim().is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
 /// A read-only value as a person reads it: "Type: Text Document", or just the
 /// value when the label adds nothing.
 fn read_only_text(n: &UiNode) -> Option<String> {
@@ -391,6 +402,12 @@ pub fn select_texts(
         }
         let owned;
         let text = if matches!(n.role, Role::Text | Role::Header) {
+            // Text inside named text is a part of it (a WPF label holds a
+            // text block with the same words, its access key marked "_"):
+            // the outer text already says it.
+            if inside_named_text(nodes, i) {
+                continue;
+            }
             n.name.trim()
         } else if let Some(t) = read_only_text(n) {
             // Read-only values inside a control are its details already.
@@ -628,6 +645,39 @@ mod tests {
         assert!(s.elements.iter().any(|e| e.name == "Open report"));
         let (texts, _) = select_texts(&nodes, SCREEN, &s.elements, 100);
         assert!(texts.is_empty(), "{texts:?}");
+    }
+
+    #[test]
+    fn text_inside_named_text_is_said_once() {
+        let nodes = vec![
+            node(Role::Window, "Form", SCREEN, None, 0),
+            node(
+                Role::Text,
+                "Customer name:",
+                Rect::new(100, 100, 120, 24),
+                Some(0),
+                1,
+            ),
+            node(
+                Role::Text,
+                "Customer _name:",
+                Rect::new(105, 104, 110, 16),
+                Some(1),
+                2,
+            ),
+            // An unnamed text container does not hide its parts.
+            node(Role::Text, "", Rect::new(100, 200, 200, 40), Some(0), 1),
+            node(
+                Role::Text,
+                "Line one",
+                Rect::new(100, 200, 200, 20),
+                Some(3),
+                2,
+            ),
+        ];
+        let (texts, _) = select_texts(&nodes, SCREEN, &[], 100);
+        let texts: Vec<_> = texts.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, ["Customer name:", "Line one"]);
     }
 
     #[test]

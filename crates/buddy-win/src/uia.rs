@@ -74,8 +74,23 @@ pub struct UiTree {
 pub enum UiaError {
     #[error(transparent)]
     Worker(#[from] WorkerError),
+    #[error("the app is not responding, so its controls can't be read")]
+    NotResponding,
+    #[error("the window closed while it was being read")]
+    Gone,
     #[error("UI Automation can't read this window: {0}")]
-    Os(#[from] windows::core::Error),
+    Os(windows::core::Error),
+}
+
+impl From<windows::core::Error> for UiaError {
+    fn from(e: windows::core::Error) -> Self {
+        // UIA_E_TIMEOUT and UIA_E_ELEMENTNOTAVAILABLE (UIAutomationCoreApi.h).
+        match e.code().0 as u32 {
+            0x8013_1505 => Self::NotResponding,
+            0x8004_0201 => Self::Gone,
+            _ => Self::Os(e),
+        }
+    }
 }
 
 /// Longest text value kept per control; enough to see what's typed in a field.
@@ -135,8 +150,11 @@ fn init() -> Result<Uia, String> {
             cache.AddProperty(UIA_ToggleToggleStatePropertyId)?;
             cache.SetTreeScope(TreeScope_Subtree)?;
             cache.SetTreeFilter(&automation.ControlViewCondition()?)?;
-            // Cached data only: no live references back into the app.
-            cache.SetAutomationElementMode(AutomationElementMode_None)?;
+            // Live elements: the real focus can be matched to them, a drop-down
+            // asked for its selection, and (M2) controls acted on. Measured no
+            // slower than cached-only elements (WPF form 222 -> 215 ms, WinForms
+            // 94 -> 79 ms), with which identity checks failed on some elements.
+            cache.SetAutomationElementMode(AutomationElementMode_Full)?;
             cache
         };
         Ok(Uia {
@@ -217,6 +235,22 @@ fn visible_text(s: String) -> String {
     }
 }
 
+/// A .NET type name such as `System.Data.DataRowView`: what XAML and WinForms
+/// apps show as the name of a bound item that was given none. It names the
+/// program's data type, not anything on screen, so it counts as no name.
+/// PascalCase segments only, at least three, so web addresses, file names and
+/// version numbers never match.
+fn is_type_name(s: &str) -> bool {
+    let base = s.split(['`', '[']).next().unwrap_or(s);
+    let parts: Vec<&str> = base.split('.').collect();
+    parts.len() >= 3
+        && parts.iter().all(|p| {
+            let mut c = p.chars();
+            c.next().is_some_and(|f| f.is_ascii_uppercase())
+                && c.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
 fn clip(s: String, max: usize) -> String {
     let s = s.trim();
     match s.char_indices().nth(max) {
@@ -270,7 +304,10 @@ fn node(e: &IUIAutomationElement, parent: Option<u32>, depth: u16) -> UiNode {
             role: e.CachedControlType().map(role).unwrap_or(Role::Unknown),
             name: e
                 .CachedName()
-                .map(|b| clip(visible_text(text(&b)), MAX_NAME_CHARS))
+                .map(|b| visible_text(text(&b)))
+                .ok()
+                .filter(|n| !is_type_name(n))
+                .map(|n| clip(n, MAX_NAME_CHARS))
                 .unwrap_or_default(),
             automation_id: e.CachedAutomationId().map(|b| text(&b)).unwrap_or_default(),
             class: e.CachedClassName().map(|b| text(&b)).unwrap_or_default(),
@@ -307,6 +344,9 @@ fn snapshot(uia: &Uia, window: Handle, limit: usize) -> Result<UiTree, UiaError>
     };
     let mut nodes = Vec::new();
     let mut truncated = false;
+    // Elements to ask one more question after the walk (see below).
+    let mut claims_focus = Vec::new();
+    let mut drop_downs = Vec::new();
     // Iterative pre-order walk over the cached tree; no calls into the app.
     let mut stack: Vec<(IUIAutomationElement, Option<u32>, u16)> = vec![(root, None, 0)];
     while let Some((e, parent, depth)) = stack.pop() {
@@ -315,7 +355,14 @@ fn snapshot(uia: &Uia, window: Handle, limit: usize) -> Result<UiTree, UiaError>
             break;
         }
         let index = nodes.len() as u32;
-        nodes.push(node(&e, parent, depth));
+        let n = node(&e, parent, depth);
+        if n.focused {
+            claims_focus.push((index as usize, e.clone()));
+        }
+        if n.role == Role::ComboBox && n.value.is_none() && !n.password {
+            drop_downs.push((index as usize, e.clone()));
+        }
+        nodes.push(n);
         // SAFETY: reads cached children; an element without children may return
         // an error or an empty array, both meaning "none".
         if let Ok(children) = unsafe { e.GetCachedChildren() } {
@@ -329,11 +376,51 @@ fn snapshot(uia: &Uia, window: Handle, limit: usize) -> Result<UiTree, UiaError>
             }
         }
     }
+    resolve_focus(uia, &mut nodes, &claims_focus);
+    for (i, e) in &drop_downs {
+        nodes[*i].value = selected_item(e);
+    }
     Ok(UiTree {
         nodes,
         truncated,
         elapsed: started.elapsed(),
     })
+}
+
+/// Windows has exactly one keyboard focus, but each element reports its own
+/// flag and some get it wrong: a WinForms grid's current cell says it has the
+/// focus even when the window is in the background. The focus Windows itself
+/// reports decides; if it can't be read, no element is marked focused (no
+/// claim is better than a wrong one: typing goes where the focus is).
+fn resolve_focus(uia: &Uia, nodes: &mut [UiNode], claims: &[(usize, IUIAutomationElement)]) {
+    if claims.is_empty() {
+        return;
+    }
+    // SAFETY: plain query on a live UIA object.
+    let focused = unsafe { uia.automation.GetFocusedElement() }.ok();
+    for (i, e) in claims {
+        nodes[*i].focused = focused.as_ref().is_some_and(|f| {
+            // SAFETY: compares two live elements.
+            unsafe { uia.automation.CompareElements(f, e) }.is_ok_and(|b| b.as_bool())
+        });
+    }
+}
+
+/// The chosen item of a drop-down that has no value: a non-editable combo box
+/// reports its choice through the Selection pattern, not the Value pattern.
+fn selected_item(e: &IUIAutomationElement) -> Option<String> {
+    // SAFETY: live calls on a live element; failures just mean "unknown".
+    unsafe {
+        let pattern: IUIAutomationSelectionPattern =
+            e.GetCurrentPatternAs(UIA_SelectionPatternId).ok()?;
+        let chosen = pattern.GetCurrentSelection().ok()?;
+        if chosen.Length().ok()? < 1 {
+            return None;
+        }
+        let name = chosen.GetElement(0).ok()?.CurrentName().ok()?;
+        let name = clip(visible_text(text(&name)), MAX_VALUE_CHARS);
+        (!name.is_empty()).then_some(name)
+    }
 }
 
 /// Reads windows through UI Automation on its own thread.
@@ -371,6 +458,31 @@ impl Automation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_dotnet_type_names_count_as_no_name() {
+        for t in [
+            "System.Data.DataRowView",
+            "Windows.UI.Xaml.Controls.ListViewItem",
+            "MyApp.ViewModels.OrderLine",
+            "System.Collections.Generic.List`1[System.String]",
+        ] {
+            assert!(is_type_name(t), "{t}");
+        }
+        for t in [
+            "www.example.com",
+            "report.final.docx",
+            "Version 1.2.3",
+            "v1.2.3",
+            "Mr. J. Smith",
+            "README.md",
+            "Total: 1,284.50",
+            "A.B",
+            "",
+        ] {
+            assert!(!is_type_name(t), "{t}");
+        }
+    }
 
     #[test]
     fn invisible_format_marks_are_removed_and_visible_text_kept() {

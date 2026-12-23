@@ -1,6 +1,7 @@
 //! Buddy's eyes on real apps with known content. Opt-in: it opens and closes
-//! Character Map, Calculator, a File Explorer window and Brave (throwaway
-//! profile), so the desktop is busy for about a minute. For each app it checks
+//! Character Map, Calculator, a File Explorer window, a WinForms and a WPF
+//! form (tests/*.ps1) and Brave (throwaway profile), so the desktop is busy
+//! for about a minute. For each app it checks
 //! that what Buddy reports matches what is known to be on screen, and times
 //! every stage over repeated looks.
 //!
@@ -117,6 +118,9 @@ struct Expect {
     exact_text: &'static [&'static str],
     /// Text only pixels show (canvas, image); OCR may be slightly off.
     ocr_text: &'static [&'static str],
+    /// Text the model must be told, wherever it comes from (a grid cell, a
+    /// field's value): checked in describe(), the model's actual input.
+    told: &'static [&'static str],
 }
 
 #[derive(Default)]
@@ -144,6 +148,12 @@ fn check(obs: &Observation, window: &Top, expect: &Expect) -> Report {
         if let Some(dup) = obs.ocr_texts.iter().find(|l| l.text.contains(text)) {
             r.missing
                 .push(format!("{text:?} repeated by OCR as {:?}", dup.text));
+        }
+    }
+    let told = obs.describe();
+    for &text in expect.told {
+        if !told.contains(text) {
+            r.missing.push(format!("the model is not told {text:?}"));
         }
     }
     for &text in expect.ocr_text {
@@ -316,12 +326,14 @@ const NO_EXPECTATIONS: Expect = Expect {
     controls: &[],
     exact_text: &[],
     ocr_text: &[],
+    told: &[],
 };
 
 const CHARMAP: Expect = Expect {
     controls: &["Select", "Copy", "Advanced view"],
     exact_text: &["Font :", "Characters to copy :"],
     ocr_text: &[],
+    told: &[],
 };
 
 const CALCULATOR: Expect = Expect {
@@ -347,6 +359,7 @@ const CALCULATOR: Expect = Expect {
     ],
     exact_text: &["Display is 0"],
     ocr_text: &[],
+    told: &[],
 };
 
 const EXPLORER_FILES: [&str; 3] = ["alpha report 2024.txt", "beta-budget.csv", "gamma notes.md"];
@@ -372,7 +385,78 @@ const BRAVE_PAGE: Expect = Expect {
     ],
     exact_text: &["Order 2024-0917", "Total due: $1,284.50 by 10:42 AM"],
     ocr_text: &["Canvas total 77.25 EUR"],
+    told: &[],
 };
+
+/// The same known form built with two .NET UI frameworks (tests/*.ps1);
+/// PowerShell 5.1 and .NET Framework ship with Windows. WinForms names a text
+/// box after the label before it; WPF gives a text box no name unless the app
+/// sets one (its label is reported as window text next to the box).
+const WINFORMS_FORM: Expect = Expect {
+    controls: &[
+        "Customer name:",
+        "PIN:",
+        "Express shipping",
+        "Save draft",
+        "Send",
+    ],
+    ..WPF_FORM
+};
+
+const WPF_FORM: Expect = Expect {
+    controls: &["Express shipping", "Save draft", "Send"],
+    exact_text: &["Invoice total: 1,284.50", "Customer name:", "PIN:"],
+    ocr_text: &[],
+    told: &[
+        "Ada Lovelace",
+        "Lahore",
+        "Blue pen",
+        "Notebook A5",
+        "Stapler",
+        "15.00",
+    ],
+};
+
+/// Opens a known .NET form from `script` and checks it; the password box must
+/// be reported as one, and its content never read.
+#[allow(clippy::too_many_arguments)]
+async fn dotnet_form(
+    eyes: &Eyes,
+    name: &str,
+    title: &str,
+    script: &str,
+    expect: &Expect,
+    work: &Path,
+    out: &Path,
+    warm: &mut Vec<Sample>,
+) -> Vec<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let file = work.join(format!("{name}.ps1"));
+    std::fs::write(&file, script).unwrap();
+    let mut child = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&file)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let w = wait_for(title, |w| w.pid == pid && w.title == title).await;
+    let mut found = look_at(eyes, name, &w, expect, out, warm).await;
+    let obs = eyes.look(Options::default()).await.expect("look");
+    let passwords: Vec<_> = obs.elements.iter().filter(|e| e.password).collect();
+    if passwords.len() != 1 || passwords[0].value.is_some() {
+        found.push(format!(
+            "{name}: expected one password box with no value read, got {passwords:?}"
+        ));
+    }
+    if obs.describe().contains("secret42") {
+        found.push(format!("{name}: the password reached the model"));
+    }
+    close(&w);
+    let _ = child.wait();
+    found
+}
 
 const BRAVE: &str = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe";
 
@@ -469,6 +553,21 @@ async fn eyes_on_real_apps() {
         }
         problems.extend(found);
         close(&w);
+    }
+
+    // .NET: WinForms (Win32 controls underneath) and WPF (its own UI Automation).
+    for (name, title, script, expect) in [
+        (
+            "winforms",
+            "Buddy WinForms test",
+            include_str!("winforms.ps1"),
+            &WINFORMS_FORM,
+        ),
+        ("wpf", "Buddy WPF test", include_str!("wpf.ps1"), &WPF_FORM),
+    ] {
+        eprintln!("== {title}");
+        let found = dotnet_form(&eyes, name, title, script, expect, &work, &out, &mut warm);
+        problems.extend(found.await);
     }
 
     // Chromium.
