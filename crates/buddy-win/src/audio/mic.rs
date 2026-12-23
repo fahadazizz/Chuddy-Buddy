@@ -16,6 +16,7 @@ use super::device::{
     Device, Event, Flow, Mmcss, Watch, default_endpoint, describe, enumerator, instant_of_qpc,
     wait_any,
 };
+use super::signal::is_digital_silence;
 use super::stream::{self, EchoControl, Opened, Options};
 use super::{AudioError, Ctx, MIC_RATE};
 use crate::com::Mta;
@@ -73,7 +74,9 @@ pub struct MicInfo {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MicStats {
     pub frames: u64,
-    /// Frames of exact digital silence: a muted or blocked microphone.
+    /// Frames of digital silence (every sample within ±2 of zero, far below
+    /// any real room): a muted or blocked microphone, or the driver's mute
+    /// while a stream starts (about 0.7 s on the Conexant headset input).
     pub zero_frames: u64,
     /// Places where captured audio was lost (microphone only).
     pub gaps: u64,
@@ -442,7 +445,7 @@ fn drain(
         }
         while let Some(f) = framer.next() {
             st.frames += 1;
-            if f.pcm.iter().all(|&x| x == 0) {
+            if is_digital_silence(&f.pcm) {
                 st.zero_frames += 1;
             }
             drop(st);

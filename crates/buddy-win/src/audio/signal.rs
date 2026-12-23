@@ -11,6 +11,13 @@ pub fn rms(pcm: &[i16]) -> f64 {
     (sum / pcm.len() as f64).sqrt()
 }
 
+/// Every sample within ±2 (-84 dBFS): digital silence. No microphone's own
+/// noise is that quiet, so it means a mute (the device, Windows' privacy
+/// switch, a driver starting up, or communications processing gating noise).
+pub fn is_digital_silence(pcm: &[i16]) -> bool {
+    pcm.iter().all(|&x| x.unsigned_abs() <= 2)
+}
+
 /// A level in dB relative to full scale; floored at -120.
 pub fn dbfs(level: f64) -> f64 {
     if level <= 1e-6 {
@@ -230,6 +237,13 @@ mod tests {
             g.corr < 0.3 && 10.0 * g.gain.max(1e-12).log10() < -30.0,
             "{g:?}"
         );
+    }
+
+    #[test]
+    fn digital_silence_includes_dither_but_not_a_quiet_room() {
+        assert!(is_digital_silence(&[0, 1, -1, 2, -2, 0]));
+        // A very quiet room, around -74 dBFS: samples of a few units.
+        assert!(!is_digital_silence(&[3, -5, 2, 6, -4, 1]));
     }
 
     #[test]

@@ -279,18 +279,30 @@ fn streams_keep_going_when_the_device_is_reopened() {
         .iter()
         .find(|(fr, _)| fr.captured_at > t_switch && fr.after_gap)
         .map(|(fr, _)| ms(fr.captured_at - t_switch));
+    // Real sound again, not the driver's start-up zeros.
+    let sound = m
+        .iter()
+        .find(|(fr, _)| {
+            fr.captured_at > t_switch
+                && fr.pcm.iter().filter(|v| **v == 0).count() < fr.pcm.len() / 2
+        })
+        .map(|(fr, _)| ms(fr.captured_at - t_switch));
     let mic_gap = m
         .windows(2)
         .map(|w| ms(w[1].0.captured_at - w[0].0.captured_at))
         .fold(0.0, f64::max);
     println!(
         "speaker: {hole:.0} ms of the beep missing around the switch, {:.0} ms heard in total; \
-         microphone: back {resumed:?} ms after the switch, longest step {mic_gap:.0} ms; {ms_:?} {ss:?}",
+         microphone: frames back {resumed:?} ms and real sound {sound:?} ms after the switch, longest step {mic_gap:.0} ms; {ms_:?} {ss:?}",
         ms(end - start) + 20.0
     );
     assert_eq!((ms_.reopened, ss.reopened), (1, 1));
     assert!(hole <= 200.0, "the speaker recovers quickly");
     assert!(mic_gap <= 300.0, "the microphone recovers quickly");
+    assert!(
+        sound.is_some_and(|s| s <= 1200.0),
+        "real sound returns after the start-up mute"
+    );
     assert!(m.last().unwrap().0.captured_at > t_switch + Duration::from_secs(2));
 }
 
@@ -314,7 +326,7 @@ fn echo_from_speaker_to_microphone_is_measured() {
         "mode", "before", "after", "played", "echo", "loss", "corr", "delay"
     );
     // Alternating modes, so a change in room noise can't pose as a mode difference.
-    let mut results: Vec<(bool, bool, f64)> = Vec::new();
+    let mut results: Vec<(bool, bool, f64, f64)> = Vec::new();
     for communications in [false, true, false, true] {
         let (_lb, lb) = loopback();
         let (mic, mf) = record(MicConfig {
@@ -328,7 +340,9 @@ fn echo_from_speaker_to_microphone_is_measured() {
         })
         .expect("speaker opens");
         let t0 = Instant::now();
-        std::thread::sleep(Duration::from_millis(1400));
+        // The driver keeps a new stream silent for its first ~0.7 s; the
+        // background is measured from 1.0 s until the speech starts.
+        std::thread::sleep(Duration::from_millis(2600));
         let t_speak = Instant::now();
         spk.play(&speech.pcm);
         std::thread::sleep(Duration::from_secs_f64(secs + 1.6));
@@ -360,7 +374,7 @@ fn echo_from_speaker_to_microphone_is_measured() {
         );
         let (first, last) = (active[0], *active.last().unwrap());
         // Background before the speech, and after it (once any echo has died).
-        let before = quantile(&m[15..speak], 0.5);
+        let before = quantile(&m[50..speak], 0.5);
         let after = quantile(&m[last + 20..n - 1], 0.5);
         let steady = (dbfs(before) - dbfs(after)).abs() <= 6.0;
         let fit = echo_fit(&r[first..=last], &m[first..(last + 26).min(n)], 25);
@@ -390,7 +404,12 @@ fn echo_from_speaker_to_microphone_is_measured() {
                 "  (room noise changed: unreliable)"
             },
         );
-        results.push((communications, steady, if below_noise { 1.0 } else { 0.0 }));
+        results.push((
+            communications,
+            steady,
+            if below_noise { 1.0 } else { 0.0 },
+            fit.corr,
+        ));
     }
     println!(
         "\nbefore/after: the microphone's background level around the speech. played: the \
@@ -415,6 +434,22 @@ fn echo_from_speaker_to_microphone_is_measured() {
             } else {
                 " (some rounds unreliable)"
             }
+        );
+    }
+    // Correlation holds up in a noisy room where levels don't: an echo makes
+    // the microphone follow the speech (>= 0.3, at a steady delay).
+    for c in [false, true] {
+        let corrs: Vec<String> = results
+            .iter()
+            .filter(|r| r.0 == c)
+            .map(|r| format!("{:.2}", r.3))
+            .collect();
+        let followed = results.iter().filter(|r| r.0 == c && r.3 >= 0.3).count();
+        println!(
+            "{}: the microphone followed the speech in {followed} of {} rounds (corr {})",
+            if c { "communications" } else { "raw" },
+            corrs.len(),
+            corrs.join(", ")
         );
     }
     assert!(
@@ -480,5 +515,110 @@ fn microphone_background_second_by_second() {
             },
             line.join(" | ")
         );
+    }
+}
+
+/// How long a freshly opened microphone stream stays near-silent, cold (no
+/// other stream open) and warm (another stream already running).
+fn onset_ms(f: &[(MicFrame, Instant)], opened: Instant) -> (f64, f64, f64) {
+    let lv: Vec<(f64, f64)> = f
+        .iter()
+        .map(|(fr, _)| {
+            (
+                ms(fr.captured_at.saturating_duration_since(opened)),
+                dbfs(rms(&fr.pcm)),
+            )
+        })
+        .collect();
+    let settled: Vec<f64> = lv
+        .iter()
+        .filter(|(t, _)| *t >= 1500.0)
+        .map(|(_, l)| *l)
+        .collect();
+    let floor = quantile(&settled, 0.5);
+    let first_ms = lv.first().map_or(f64::NAN, |(t, _)| *t);
+    // The first frame from which the level stays within 15 dB of the settled background.
+    let onset = lv
+        .iter()
+        .enumerate()
+        .find(|(i, _)| lv[*i..].iter().take(10).all(|(_, l)| *l > floor - 15.0))
+        .map_or(f64::NAN, |(_, (t, _))| *t);
+    (first_ms, onset, floor)
+}
+
+#[test]
+#[ignore = "uses the real microphone; plays nothing"]
+fn microphone_start_up_silence_is_measured() {
+    for communications in [false, true] {
+        let cfg = MicConfig {
+            communications,
+            ..MicConfig::default()
+        };
+        let mut cold = Vec::new();
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(1500));
+            let opened = Instant::now();
+            let (mic, f) = record(cfg.clone());
+            std::thread::sleep(Duration::from_millis(2500));
+            drop(mic);
+            cold.push(onset_ms(&f.lock().unwrap(), opened));
+        }
+        // Warm: a second stream opened while one has been running for 2 s.
+        let (keep, _) = record(cfg.clone());
+        std::thread::sleep(Duration::from_secs(2));
+        let opened = Instant::now();
+        let (mic, f) = record(cfg.clone());
+        std::thread::sleep(Duration::from_millis(2500));
+        drop((mic, keep));
+        let warm = onset_ms(&f.lock().unwrap(), opened);
+        let fmt = |(first, onset, floor): (f64, f64, f64)| {
+            format!(
+                "first frame {first:.0} ms, normal level from {onset:.0} ms (background {floor:.1} dBFS)"
+            )
+        };
+        println!(
+            "{}:",
+            if communications {
+                "communications"
+            } else {
+                "raw"
+            }
+        );
+        for c in &cold {
+            println!("  cold: {}", fmt(*c));
+        }
+        println!("  warm: {}", fmt(warm));
+    }
+}
+
+#[test]
+#[ignore = "uses the real microphone; plays nothing; diagnostic"]
+fn microphone_first_seconds_profile() {
+    for communications in [false, true] {
+        for _ in 0..2 {
+            std::thread::sleep(Duration::from_millis(1500));
+            let opened = Instant::now();
+            let (mic, f) = record(MicConfig {
+                communications,
+                ..MicConfig::default()
+            });
+            std::thread::sleep(Duration::from_millis(3000));
+            drop(mic);
+            let f = f.lock().unwrap();
+            let first = f.first().map_or(0.0, |(fr, _)| ms(fr.captured_at - opened));
+            let profile: Vec<String> = f
+                .chunks(5)
+                .map(|c| {
+                    let s: Vec<i16> = c.iter().flat_map(|(fr, _)| fr.pcm.clone()).collect();
+                    let zeros = s.iter().filter(|v| **v == 0).count() * 100 / s.len().max(1);
+                    format!("{:.0}{}", dbfs(rms(&s)), if zeros > 50 { "z" } else { "" })
+                })
+                .collect();
+            println!(
+                "{} first frame {first:.0} ms; dBFS per 100 ms (z = mostly exact zeros): {}",
+                if communications { "comm" } else { "raw " },
+                profile.join(" ")
+            );
+        }
     }
 }

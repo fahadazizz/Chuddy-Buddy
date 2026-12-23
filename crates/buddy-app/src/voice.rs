@@ -366,7 +366,7 @@ fn play_checked(audio: &[u8]) -> Result<(), String> {
 
 /// `buddy voice mic-test`: background, then speech, then play it back.
 pub fn mic_test() -> ExitCode {
-    use buddy_win::audio::signal::{dbfs, quantile, rms, tone};
+    use buddy_win::audio::signal::{dbfs, is_digital_silence, quantile, rms, tone};
     use buddy_win::audio::{MicConfig, Speaker, SpeakerConfig};
     use std::time::{Duration, Instant};
 
@@ -418,7 +418,23 @@ pub fn mic_test() -> ExitCode {
     let level = |v: &[&buddy_win::audio::MicFrame], q: f64| {
         quantile(&v.iter().map(|fr| rms(&fr.pcm)).collect::<Vec<_>>(), q)
     };
-    let floor = dbfs(level(&quiet, 0.5));
+    // The background: the quieter part of the real sound before the beep
+    // (digital-silence frames are mutes, not the room).
+    let live: Vec<&buddy_win::audio::MicFrame> = quiet
+        .iter()
+        .copied()
+        .filter(|fr| !is_digital_silence(&fr.pcm))
+        .collect();
+    let floor = if live.is_empty() {
+        -96.0
+    } else {
+        dbfs(level(&live, 0.25))
+    };
+    // Speech is sustained: at least 1 s of 20 ms frames 10 dB over the background.
+    let voiced = talk
+        .iter()
+        .filter(|fr| dbfs(rms(&fr.pcm)) > floor + 10.0)
+        .count();
     let speech = dbfs(level(&talk, 0.9));
     let samples: Vec<i16> = talk.iter().flat_map(|fr| fr.pcm.iter().copied()).collect();
     let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
@@ -432,6 +448,22 @@ pub fn mic_test() -> ExitCode {
         dbfs(f64::from(peak) / 32768.0)
     );
     println!("  clipped samples  {clipped}");
+    println!("  sustained sound  {:.1} s of 4.7 s", voiced as f64 * 0.02);
+    if std::env::var_os("BUDDY_MIC_PROFILE").is_some() {
+        let all = within(start, t_talk + Duration::from_secs(5));
+        let p: Vec<String> = all
+            .chunks(5)
+            .map(|c| {
+                let v: Vec<i16> = c.iter().flat_map(|fr| fr.pcm.iter().copied()).collect();
+                format!("{:.0}", dbfs(rms(&v)))
+            })
+            .collect();
+        println!(
+            "  per 100 ms       {} (talk from {:.1} s)",
+            p.join(" "),
+            (t_talk - start).as_secs_f64()
+        );
+    }
     println!(
         "  frames           {} ({} of digital silence, {} gaps)",
         stats.frames, stats.zero_frames, stats.gaps
@@ -440,9 +472,10 @@ pub fn mic_test() -> ExitCode {
         && stats.zero_frames * 10 >= stats.frames * 9
     {
         Err("the microphone sends only digital silence: it is muted (keyboard mute key, Sound settings) or the wrong input is selected".into())
-    } else if speech - floor < 10.0 {
+    } else if speech - floor < 10.0 || voiced < 50 {
         Err(format!(
-            "Buddy barely hears you ({:.1} dB above the background): check Sound settings > Input is the mic you talk into, that it isn't muted, and its level",
+            "Buddy heard no sustained speech ({:.1} s of sound, {:.1} dB above the background): check Sound settings > Input is the mic you talk into, that it isn't muted, and its level",
+            voiced as f64 * 0.02,
             speech - floor
         ))
     } else if clipped * 1000 > samples.len() {
