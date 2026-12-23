@@ -212,8 +212,20 @@ pub fn admin_check(close: bool) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        println!(
+            "Approved. Switch back to {:?} within 5 seconds...",
+            window.title
+        );
+        tokio::time::sleep(Duration::from_secs(5)).await;
         let result = async {
             let o = remote.look(false).await?;
+            if o.window.as_ref().map(|w| w.handle) != Some(window.handle) {
+                println!(
+                    "The window in front is not {:?}; the copy did nothing. Run the check again.",
+                    window.title
+                );
+                return Ok(());
+            }
             let title = o
                 .window
                 .as_ref()
