@@ -13,6 +13,7 @@ pub mod ocr;
 pub mod pointer;
 pub mod presence;
 pub mod secret;
+pub mod talk;
 pub mod touch;
 pub mod uia;
 pub mod worker;
@@ -35,7 +36,7 @@ use windows::Win32::UI::HiDpi::{
     AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     GetThreadDpiAwarenessContext, SetProcessDpiAwarenessContext,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 /// True when this thread works in physical pixels on every monitor
 /// (Per-Monitor-V2). Buddy's coordinate model depends on it, and it comes from
@@ -80,10 +81,14 @@ pub enum InstanceError {
 
 impl SingleInstance {
     pub fn acquire() -> Result<Self, InstanceError> {
+        Self::named(w!("Local\\Buddy.SingleInstance"))
+    }
+
+    fn named(name: PCWSTR) -> Result<Self, InstanceError> {
         // SAFETY: creates (or opens) a named mutex in this session's namespace.
         // GetLastError is read immediately, before any other API call.
         unsafe {
-            let handle = CreateMutexW(None, false, w!("Local\\Buddy.SingleInstance"))?;
+            let handle = CreateMutexW(None, false, name)?;
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 let _ = CloseHandle(handle);
                 return Err(InstanceError::AlreadyRunning);
@@ -106,12 +111,14 @@ mod tests {
 
     #[test]
     fn second_instance_is_refused_until_first_is_dropped() {
-        let first = SingleInstance::acquire().expect("first");
+        // Its own lock: a Buddy running on this PC holds the real one.
+        let name = w!("Local\\Buddy.SingleInstance.Test");
+        let first = SingleInstance::named(name).expect("first");
         assert!(matches!(
-            SingleInstance::acquire(),
+            SingleInstance::named(name),
             Err(InstanceError::AlreadyRunning)
         ));
         drop(first);
-        SingleInstance::acquire().expect("again after release");
+        SingleInstance::named(name).expect("again after release");
     }
 }

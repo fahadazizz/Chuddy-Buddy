@@ -8,6 +8,8 @@ use anyhow::Context;
 use buddy_core::LogLevel;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Registry, fmt, reload};
@@ -25,11 +27,19 @@ pub struct Logging {
 fn filter_for(level: LogLevel) -> EnvFilter {
     let l = level.as_str();
     EnvFilter::new(format!(
-        "warn,buddy={l},buddy_core={l},buddy_win={l},buddy_see={l}"
+        "warn,buddy={l},buddy_core={l},buddy_win={l},buddy_see={l},buddy_pixels={l},buddy_voice={l}"
     ))
 }
 
-pub fn init(level: LogLevel, dir: &Path) -> anyhow::Result<Logging> {
+/// What the console shows; the file always gets everything at the level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Console {
+    All,
+    /// For commands that print their own output: only warnings and errors.
+    Warnings,
+}
+
+pub fn init(level: LogLevel, dir: &Path, console: Console) -> anyhow::Result<Logging> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let file = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
@@ -54,7 +64,11 @@ pub fn init(level: LogLevel, dir: &Path) -> anyhow::Result<Logging> {
             fmt::layer()
                 .with_writer(std::io::stderr)
                 .with_ansi(std::io::stderr().is_terminal())
-                .with_target(false),
+                .with_target(false)
+                .with_filter(match console {
+                    Console::All => LevelFilter::TRACE,
+                    Console::Warnings => LevelFilter::WARN,
+                }),
         )
         .with(fmt::layer().with_writer(file).with_ansi(false))
         .try_init()

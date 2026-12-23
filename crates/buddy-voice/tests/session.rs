@@ -32,9 +32,19 @@ struct State {
     open: u32,
     max_open: u32,
     speech_bytes: usize,
+    /// Per connection: bytes of speech in the turn being marked
+    /// (activityStart..activityEnd). Like Gemini, a connection only knows
+    /// the turns it was given.
+    activity: HashMap<u32, usize>,
+    /// Per connection: whether setup turned the server's own speech detection off.
+    vad_disabled: Vec<bool>,
+    /// Per connection: the order of realtime input kinds received.
+    order: Vec<Vec<&'static str>>,
     silence_frames: u32,
     refuse_handles: bool,
     idle_close: Option<Duration>,
+    /// Don't answer finished turns (the answer is lost with the connection).
+    no_answers: bool,
     down: bool,
 }
 
@@ -138,6 +148,10 @@ async fn serve(
         s.connections += 1;
         let id = s.connections;
         s.setups.push(handle.clone());
+        s.vad_disabled.push(
+            setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["disabled"] == true,
+        );
+        s.order.push(Vec::new());
         if !key_ok {
             return Err("API key not valid");
         }
@@ -206,10 +220,34 @@ async fn serve(
                     let pcm = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
                     let mut s = st.lock().unwrap();
                     if pcm.iter().all(|&b| b == 0) { s.silence_frames += 1 } else { s.speech_bytes += pcm.len() }
+                    if let Some(a) = s.activity.get_mut(&id) { *a += pcm.len() }
+                    let c = (id - 1) as usize;
+                    if s.order[c].last() != Some(&"audio") { s.order[c].push("audio") }
                     continue;
                 }
-                let Some(text) = r["text"].as_str() else { continue };
-                let reply = if let Some(w) = text.strip_prefix("remember ") {
+                if r.get("activityStart").is_some() {
+                    let mut s = st.lock().unwrap();
+                    s.activity.insert(id, 0);
+                    s.order[(id - 1) as usize].push("start");
+                    continue;
+                }
+                let heard = if r.get("activityEnd").is_some() {
+                    let mut s = st.lock().unwrap();
+                    s.order[(id - 1) as usize].push("end");
+                    Some(s.activity.remove(&id).unwrap_or(0))
+                } else {
+                    None
+                };
+                let owned;
+                let text: &str = match (heard, r["text"].as_str()) {
+                    (Some(n), _) => { owned = format!("__heard {n}"); &owned }
+                    (None, Some(t)) => t,
+                    (None, None) => continue,
+                };
+                if heard.is_some() && st.lock().unwrap().no_answers { continue }
+                let reply = if let Some(n) = text.strip_prefix("__heard ") {
+                    format!("heard {n} bytes")
+                } else if let Some(w) = text.strip_prefix("remember ") {
                     st.lock().unwrap().words.insert(session, w.to_owned());
                     "ok".to_owned()
                 } else if text == "what word?" {
@@ -628,6 +666,8 @@ async fn microphone_audio_that_waited_through_an_outage_is_dropped() {
     let fake = Fake::start().await;
     let mut cfg = fake.config(Mode::Always);
     cfg.backoff = vec![Duration::from_millis(900)];
+    // Without push-to-talk: the server listens for speech itself.
+    cfg.push_to_talk = false;
     let mut s = Session::start(cfg);
     until(&mut s, Duration::from_secs(5), |e| {
         matches!(e, Event::Connected { .. })
@@ -661,5 +701,203 @@ async fn microphone_audio_that_waited_through_an_outage_is_dropped() {
     s.audio(vec![7u8; 640]);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(fake.st().speech_bytes, 640);
+    s.close().await;
+}
+
+/// One push-to-talk turn: 20 ms frames between the markers.
+async fn talk(s: &mut Session, frames: usize) -> Vec<Event> {
+    s.activity_start();
+    for _ in 0..frames {
+        s.audio(vec![7u8; 640]);
+    }
+    s.activity_end();
+    until(s, Duration::from_secs(5), |e| *e == Event::TurnComplete).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_to_talk_turn_arrives_whole_and_in_order() {
+    let fake = Fake::start().await;
+    let mut s = Session::start(fake.config(LONG));
+    // On demand: the first turn also opens the connection.
+    let ev = talk(&mut s, 50).await;
+    assert_eq!(
+        ev[0],
+        Event::Connected {
+            connection: 1,
+            resumed: false
+        }
+    );
+    assert!(
+        ev.contains(&Event::Said("heard 32000 bytes".into())),
+        "{ev:?}"
+    );
+    let ev = talk(&mut s, 10).await;
+    assert!(
+        ev.contains(&Event::Said("heard 6400 bytes".into())),
+        "{ev:?}"
+    );
+    {
+        let st = fake.st();
+        assert_eq!(
+            st.vad_disabled,
+            vec![true],
+            "the server's own speech detection is off"
+        );
+        assert_eq!(
+            st.order[0],
+            ["start", "audio", "end", "start", "audio", "end"]
+        );
+    }
+    s.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_first_connection_loses_no_words() {
+    let fake = Fake::start().await;
+    let mut cfg = fake.config(LONG);
+    // Against Gemini the first connection takes about a second; here the
+    // first attempts fail and the back-off takes ~1.5 s, all of it spent
+    // while the person is talking.
+    cfg.backoff = [500, 1000].map(Duration::from_millis).to_vec();
+    let mut s = Session::start(cfg);
+    fake.st().down = true;
+    s.activity_start();
+    for _ in 0..50 {
+        s.audio(vec![7u8; 640]);
+    }
+    s.activity_end();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    fake.st().down = false;
+    let ev = until(&mut s, Duration::from_secs(5), |e| {
+        *e == Event::TurnComplete
+    })
+    .await;
+    assert!(
+        !ev.iter().any(|e| matches!(e, Event::DroppedAudio(_))),
+        "{ev:?}"
+    );
+    assert!(
+        ev.iter().any(|e| matches!(e, Event::Reconnecting { .. })),
+        "the connection really was slow: {ev:?}"
+    );
+    assert!(
+        ev.contains(&Event::Said("heard 32000 bytes".into())),
+        "{ev:?}"
+    );
+    s.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_to_talk_speech_survives_a_drop_mid_turn() {
+    let fake = Fake::start().await;
+    let mut cfg = fake.config(Mode::Always);
+    cfg.backoff = vec![Duration::from_millis(600)];
+    let mut s = Session::start(cfg);
+    until(&mut s, Duration::from_secs(5), |e| {
+        matches!(e, Event::Connected { .. })
+    })
+    .await;
+    s.activity_start();
+    for _ in 0..10 {
+        s.audio(vec![7u8; 640]);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fake.send(Ctl::Drop);
+    until(&mut s, Duration::from_secs(3), |e| {
+        matches!(e, Event::Reconnecting { .. })
+    })
+    .await;
+    // Still talking during the outage.
+    for _ in 0..10 {
+        s.audio(vec![7u8; 640]);
+    }
+    s.activity_end();
+    let ev = until(&mut s, Duration::from_secs(5), |e| {
+        *e == Event::TurnComplete
+    })
+    .await;
+    assert!(
+        !ev.iter().any(|e| matches!(e, Event::DroppedAudio(_))),
+        "{ev:?}"
+    );
+    // The new connection is given the whole turn: what was said before the
+    // drop (sent to a connection that died) and during the outage.
+    assert!(
+        ev.contains(&Event::Said("heard 12800 bytes".into())),
+        "{ev:?}"
+    );
+    {
+        let st = fake.st();
+        assert_eq!(
+            st.order[1],
+            ["start", "audio", "end"],
+            "a marked turn on the new connection"
+        );
+    }
+    s.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_whose_answer_was_cut_off_is_asked_again() {
+    let fake = Fake::start().await;
+    let mut cfg = fake.config(Mode::Always);
+    cfg.backoff = vec![Duration::from_millis(100)];
+    let mut s = Session::start(cfg);
+    until(&mut s, Duration::from_secs(5), |e| {
+        matches!(e, Event::Connected { .. })
+    })
+    .await;
+    // The whole turn reaches Gemini, then the connection dies before the answer.
+    fake.st().no_answers = true;
+    s.activity_start();
+    for _ in 0..25 {
+        s.audio(vec![7u8; 640]);
+    }
+    s.activity_end();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(fake.st().order[0], ["start", "audio", "end"]);
+    fake.st().no_answers = false;
+    fake.send(Ctl::Drop);
+    let ev = until(&mut s, Duration::from_secs(5), |e| {
+        *e == Event::TurnComplete
+    })
+    .await;
+    assert!(
+        ev.contains(&Event::Said("heard 16000 bytes".into())),
+        "{ev:?}"
+    );
+    s.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_over_while_the_person_talks_keeps_the_whole_turn() {
+    let fake = Fake::start().await;
+    let mut s = Session::start(fake.config(Mode::Always));
+    until(&mut s, Duration::from_secs(5), |e| {
+        matches!(e, Event::Connected { .. })
+    })
+    .await;
+    s.activity_start();
+    for _ in 0..10 {
+        s.audio(vec![7u8; 640]);
+    }
+    // Google warns while the key is still held; the next connection takes over.
+    fake.send(Ctl::GoAway(3.0));
+    until(&mut s, Duration::from_secs(5), |e| {
+        matches!(e, Event::HandedOver { .. })
+    })
+    .await;
+    for _ in 0..10 {
+        s.audio(vec![7u8; 640]);
+    }
+    s.activity_end();
+    let ev = until(&mut s, Duration::from_secs(5), |e| {
+        *e == Event::TurnComplete
+    })
+    .await;
+    assert!(
+        ev.contains(&Event::Said("heard 12800 bytes".into())),
+        "{ev:?}"
+    );
     s.close().await;
 }

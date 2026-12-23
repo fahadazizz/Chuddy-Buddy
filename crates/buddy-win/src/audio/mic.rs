@@ -17,7 +17,7 @@ use super::device::{
     wait_any,
 };
 use super::signal::is_digital_silence;
-use super::stream::{self, EchoControl, Opened, Options};
+use super::stream::{self, EchoControl, Opened, Options, Processing};
 use super::{AudioError, Ctx, MIC_RATE};
 use crate::com::Mta;
 
@@ -36,9 +36,8 @@ pub struct MicConfig {
     /// Audio is delivered in frames of this length.
     pub frame: Duration,
     pub source: Source,
-    /// Windows' communications processing (echo cancellation and noise
-    /// suppression where the device or Windows offers them).
-    pub communications: bool,
+    /// What Windows does to the sound (only for `Source::Mic`).
+    pub processing: Processing,
 }
 
 impl Default for MicConfig {
@@ -47,7 +46,9 @@ impl Default for MicConfig {
             rate: MIC_RATE,
             frame: Duration::from_millis(20),
             source: Source::Mic,
-            communications: true,
+            // Measured: lost no speech, where the default and communications
+            // modes gated quiet sound and the start of words.
+            processing: Processing::Speech,
         }
     }
 }
@@ -69,6 +70,8 @@ pub struct MicInfo {
     pub echo: EchoControl,
     /// The stream's buffer.
     pub buffer: Duration,
+    /// Whether the device can give its unprocessed signal (`None`: unknown).
+    pub raw_supported: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -200,13 +203,17 @@ fn open_stream(
             rate: cfg.rate,
             buffer: Duration::from_millis(100),
             loopback: cfg.source == Source::Loopback,
-            communications: cfg.communications && cfg.source == Source::Mic,
+            processing: if cfg.source == Source::Mic {
+                cfg.processing
+            } else {
+                Processing::Default
+            },
         },
     )?;
     // SAFETY: the capture service of an initialised capture/loopback client.
     let capture: IAudioCaptureClient =
         unsafe { opened.client.GetService() }.ctx("capture client")?;
-    let echo = if cfg.source == Source::Mic && cfg.communications {
+    let echo = if cfg.source == Source::Mic && cfg.processing == Processing::Communications {
         let speaker = default_endpoint(en, Flow::Speaker)
             .and_then(|d| describe(&d))
             .ok();
@@ -220,6 +227,7 @@ fn open_stream(
         device,
         echo,
         buffer: Duration::from_secs_f64(f64::from(opened.buffer_frames) / f64::from(cfg.rate)),
+        raw_supported: super::device::raw_supported(&dev),
     };
     Ok(Stream {
         capture,

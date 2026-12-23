@@ -5,10 +5,11 @@ use std::time::Duration;
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDCLNT_STREAMOPTIONS_NONE, AUDIO_EFFECT,
-    AUDIO_EFFECT_STATE_ON, AudioCategory_Communications, AudioClientProperties,
-    IAcousticEchoCancellationControl, IAudioClient2, IAudioEffectsManager, IAudioSessionControl,
-    IAudioSessionControl2, IMMDevice, WAVE_FORMAT_PCM, WAVEFORMATEX,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDCLNT_STREAMOPTIONS_NONE, AUDCLNT_STREAMOPTIONS_RAW,
+    AUDIO_EFFECT, AUDIO_EFFECT_STATE_ON, AudioCategory_Communications, AudioCategory_Other,
+    AudioCategory_Speech, AudioClientProperties, IAcousticEchoCancellationControl, IAudioClient2,
+    IAudioEffectsManager, IAudioSessionControl, IAudioSessionControl2, IMMDevice, WAVE_FORMAT_PCM,
+    WAVEFORMATEX,
 };
 use windows::Win32::Media::KernelStreaming::AUDIO_EFFECT_TYPE_ACOUSTIC_ECHO_CANCELLATION;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree};
@@ -28,7 +29,23 @@ pub(crate) struct Options {
     pub rate: u32,
     pub buffer: Duration,
     pub loopback: bool,
-    pub communications: bool,
+    pub processing: Processing,
+}
+
+/// What Windows does to a stream's sound.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Processing {
+    /// The device's default effects.
+    #[default]
+    Default,
+    /// Windows' voice-call processing: echo cancellation where offered,
+    /// noise suppression, automatic gain.
+    Communications,
+    /// The processing Windows applies for speech recognition.
+    Speech,
+    /// The device's raw signal, with its effects bypassed, where the device
+    /// supports it (otherwise the default effects).
+    Unprocessed,
 }
 
 /// 16-bit mono PCM at `rate`; Windows converts from and to the device's mix format.
@@ -47,16 +64,25 @@ fn format(rate: u32) -> WAVEFORMATEX {
 pub(crate) fn open(dev: &IMMDevice, o: &Options) -> Result<Opened, AudioError> {
     // SAFETY: activates an audio client on a live device.
     let client: IAudioClient2 = unsafe { dev.Activate(CLSCTX_ALL, None) }.ctx("audio client")?;
-    if o.communications {
+    let (category, options) = match o.processing {
+        Processing::Default => (None, AUDCLNT_STREAMOPTIONS_NONE),
+        Processing::Communications => (
+            Some(AudioCategory_Communications),
+            AUDCLNT_STREAMOPTIONS_NONE,
+        ),
+        Processing::Speech => (Some(AudioCategory_Speech), AUDCLNT_STREAMOPTIONS_NONE),
+        Processing::Unprocessed => (Some(AudioCategory_Other), AUDCLNT_STREAMOPTIONS_RAW),
+    };
+    if let Some(category) = category {
         let props = AudioClientProperties {
             cbSize: size_of::<AudioClientProperties>() as u32,
             bIsOffload: false.into(),
-            eCategory: AudioCategory_Communications,
-            Options: AUDCLNT_STREAMOPTIONS_NONE,
+            eCategory: category,
+            Options: options,
         };
         // SAFETY: `props` is a fully initialised struct that outlives the call;
         // it must be set before Initialize.
-        unsafe { client.SetClientProperties(&props) }.ctx("communications category")?;
+        unsafe { client.SetClientProperties(&props) }.ctx("stream category")?;
     }
     let mut flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
         | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM

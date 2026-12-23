@@ -83,18 +83,23 @@ pub fn key_delete(service: Service) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn key_and_runtime() -> Option<(secret::Secret, tokio::runtime::Runtime)> {
-    let key = match secret::load("gemini") {
-        Ok(Some(k)) => k,
+/// The stored Gemini key, or why there is none (printed).
+pub fn stored_key() -> Option<secret::Secret> {
+    match secret::load("gemini") {
+        Ok(Some(k)) => Some(k),
         Ok(None) => {
             eprintln!("buddy: no Gemini key is stored. Add one with: buddy key set gemini");
-            return None;
+            None
         }
         Err(e) => {
             eprintln!("buddy: {e}");
-            return None;
+            None
         }
-    };
+    }
+}
+
+fn key_and_runtime() -> Option<(secret::Secret, tokio::runtime::Runtime)> {
+    let key = stored_key()?;
     match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -312,7 +317,7 @@ fn play_checked(audio: &[u8]) -> Result<(), String> {
 
     let (_lb, frames) = recorder(MicConfig {
         source: Source::Loopback,
-        communications: false,
+        processing: buddy_win::audio::Processing::Default,
         ..MicConfig::default()
     })
     .map_err(|e| e.to_string())?;
@@ -380,8 +385,9 @@ pub fn mic_test() -> ExitCode {
     };
     let info = mic.info();
     println!(
-        "Microphone: {} (Windows communications processing; echo cancellation {})",
+        "Microphone: {} ({:?} processing; echo cancellation {})",
         info.device.name,
+        MicConfig::default().processing,
         if info.echo.on {
             "on"
         } else if info.echo.offered {
@@ -512,4 +518,465 @@ pub fn mic_test() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `buddy voice speech-check`: a spoken question as one push-to-talk turn,
+/// streamed in 20 ms frames at real-time pace, exactly as the microphone
+/// path sends it. Checks Gemini heard it and answered it.
+pub fn speech_check(
+    model: &str,
+    usage_file: &Path,
+    question: Option<&str>,
+    system: bool,
+    trim: bool,
+) -> ExitCode {
+    use buddy_voice::{Event, Mode, Session, SessionConfig};
+    use std::time::{Duration, Instant};
+
+    let Some((key, rt)) = key_and_runtime() else {
+        return ExitCode::FAILURE;
+    };
+    let custom = question.is_some();
+    let question = question.unwrap_or("What is two plus three? Answer with one word.");
+    let mut speech = match buddy_win::audio::synthesize(question) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("buddy: offline voice: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if speech.rate != buddy_win::audio::MIC_RATE {
+        eprintln!(
+            "buddy: the offline voice speaks at {} Hz; this check needs {} Hz",
+            speech.rate,
+            buddy_win::audio::MIC_RATE
+        );
+        return ExitCode::FAILURE;
+    }
+    // Trailing silence: 20 ms blocks after the last one above -45 dBFS.
+    let blocks: Vec<&[i16]> = speech.pcm.chunks(320).collect();
+    let last = blocks
+        .iter()
+        .rposition(|b| buddy_win::audio::signal::dbfs(buddy_win::audio::signal::rms(b)) > -45.0)
+        .unwrap_or(blocks.len().saturating_sub(1));
+    let trailing_ms = (blocks.len() - 1 - last) * 20;
+    println!(
+        "The voice ends with {trailing_ms} ms of silence{}.",
+        if trim { "; cut off" } else { "" }
+    );
+    if trim {
+        speech.pcm.truncate((last + 1) * 320);
+    }
+    println!(
+        "Sending {question:?} spoken by {} ({:.1} s) as one push-to-talk turn to {model}...",
+        speech.voice,
+        speech.pcm.len() as f64 / 16_000.0
+    );
+    let result = rt.block_on(async {
+        let mut cfg = SessionConfig::new(
+            model,
+            key.expose(),
+            Mode::OnDemand {
+                keep_open: Duration::from_secs(10),
+            },
+        );
+        cfg.push_to_talk = true;
+        cfg.usage_file = Some(usage_file.to_owned());
+        if system {
+            cfg.system_instruction = Some(crate::talk::SYSTEM.into());
+        }
+        let mut s = Session::start(cfg);
+        let t0 = Instant::now();
+        s.activity_start();
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        let mut frames = speech.pcm.chunks(320);
+        let mut released: Option<Instant> = None;
+        let (mut heard, mut said, mut first, mut connected) =
+            (String::new(), String::new(), None, None);
+        // Stream the frames in real time and read events as they come.
+        loop {
+            tokio::select! {
+                _ = tick.tick(), if released.is_none() => match frames.next() {
+                    Some(f) => s.audio(f.iter().flat_map(|v| v.to_le_bytes()).collect()),
+                    None => {
+                        s.activity_end();
+                        released = Some(Instant::now());
+                    }
+                },
+                e = tokio::time::timeout(Duration::from_secs(30), s.next_event()) => {
+                    let e = e.map_err(|_| "no answer within 30 s".to_owned())?
+                        .ok_or("the session ended")?;
+                    match e {
+                        Event::Connected { .. } => connected = Some(t0.elapsed()),
+                        Event::Heard(t) => heard.push_str(&t),
+                        Event::Said(t) => said.push_str(&t),
+                        Event::Audio(_) if first.is_none() => {
+                            first = released.map(|r| r.elapsed());
+                        }
+                        Event::TurnComplete => break,
+                        Event::Lost(w) => return Err(w),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        s.close().await;
+        Ok::<_, String>((heard, said, first, connected))
+    });
+    match result {
+        Ok((heard, said, first, connected)) => {
+            let ms = |d: Option<Duration>| {
+                d.map_or("-".into(), |d| {
+                    format!("{:.0} ms", d.as_secs_f64() * 1000.0)
+                })
+            };
+            println!(
+                "  connected        {} after the turn started (while \"speaking\")",
+                ms(connected)
+            );
+            println!("  Gemini heard     {:?}", heard.trim());
+            println!("  it said          {:?}", said.trim());
+            println!("  first sound      {} after the end of the turn", ms(first));
+            let answer = said.to_lowercase();
+            let right = answer.contains("five") || answer.contains('5');
+            let h = heard.to_lowercase();
+            let understood =
+                h.contains("two plus three") || h.contains("2 + 3") || h.contains("2+3");
+            if custom {
+                // No known answer to check: report what happened.
+                return if first.is_some() && !said.trim().is_empty() {
+                    println!("PASS: Gemini answered the spoken question.");
+                    ExitCode::SUCCESS
+                } else {
+                    eprintln!("FAIL: no spoken answer");
+                    ExitCode::FAILURE
+                };
+            }
+            if right && first.is_some() {
+                println!(
+                    "PASS: Gemini answered the spoken question{}.",
+                    if understood {
+                        ""
+                    } else {
+                        " (its transcript of the question differs)"
+                    }
+                );
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("FAIL: expected a spoken \"five\"");
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("buddy: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `buddy voice mic-compare`: records the same speech through all four of
+/// Windows' microphone processing modes at once (each mode is its own
+/// processing pipeline), then measures, against the unprocessed signal, how
+/// much of the speech each mode turned into digital silence and how late
+/// each mode let the first word through. Nothing is sent anywhere.
+pub fn mic_compare(gemini: Option<(&str, &Path)>) -> ExitCode {
+    use buddy_win::audio::signal::{dbfs, is_digital_silence, quantile, rms, tone};
+    use buddy_win::audio::{MicConfig, MicFrame, Processing, Speaker, SpeakerConfig};
+    use std::time::{Duration, Instant};
+
+    const MODES: [Processing; 4] = [
+        Processing::Unprocessed,
+        Processing::Default,
+        Processing::Communications,
+        Processing::Speech,
+    ];
+    let mut mics = Vec::new();
+    for p in MODES {
+        match recorder(MicConfig {
+            processing: p,
+            ..MicConfig::default()
+        }) {
+            Ok(v) => mics.push(v),
+            Err(e) => {
+                eprintln!("buddy: microphone ({p:?}): {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let info = mics[0].0.info();
+    println!(
+        "Microphone: {} (unprocessed signal supported: {})",
+        info.device.name,
+        match info.raw_supported {
+            Some(true) => "yes",
+            Some(false) => "no, so \"Unprocessed\" gets the default effects",
+            None => "unknown",
+        }
+    );
+    if info.raw_supported != Some(true) {
+        eprintln!("buddy: without an unprocessed signal there is no reference to compare against");
+        return ExitCode::FAILURE;
+    }
+    let beep = Speaker::start(SpeakerConfig::default()).ok();
+    let beep = |hz: f64| {
+        if let Some(b) = &beep {
+            b.play(&tone(24_000, hz, 0.12, 0.08));
+        }
+    };
+    // Past the start-up mute of every stream.
+    std::thread::sleep(Duration::from_millis(1500));
+    println!("Stay quiet for 3 seconds...");
+    let quiet = (Instant::now(), Instant::now() + Duration::from_secs(3));
+    std::thread::sleep(Duration::from_secs(3));
+    let prompts = [
+        (
+            "normal voice",
+            "Say in your normal voice: \"What time zone is Pakistan in?\"",
+        ),
+        (
+            "quiet voice",
+            "Now QUIETLY, as if someone nearby is asleep: \"testing one two three\"",
+        ),
+        (
+            "instant start",
+            "Start speaking the INSTANT you hear the beep: \"Tell me one fact about Rust.\"",
+        ),
+    ];
+    let mut windows = Vec::new();
+    for (name, text) in prompts {
+        println!("{text}  (4 seconds, after the beep)");
+        std::thread::sleep(Duration::from_millis(1200));
+        beep(880.0);
+        let from = Instant::now();
+        std::thread::sleep(Duration::from_secs(4));
+        windows.push((name, from, Instant::now()));
+    }
+    beep(660.0);
+    std::thread::sleep(Duration::from_millis(300));
+
+    // Frames of every mode in 20 ms bins on the capture clock.
+    let t0 = quiet.0;
+    let bin = |t: Instant| -> Option<i64> {
+        t.checked_duration_since(t0)
+            .map(|d| (d.as_millis() / 20) as i64)
+    };
+    let binned: Vec<std::collections::BTreeMap<i64, (bool, f64)>> = mics
+        .iter()
+        .map(|(_, frames)| {
+            frames
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|f: &MicFrame| {
+                    Some((
+                        bin(f.captured_at)?,
+                        (is_digital_silence(&f.pcm), dbfs(rms(&f.pcm))),
+                    ))
+                })
+                .collect()
+        })
+        .collect();
+    let (q0, q1) = (bin(quiet.0).unwrap_or(0), bin(quiet.1).unwrap_or(0));
+    let reference = &binned[0];
+    let bg: Vec<f64> = (q0..q1)
+        .filter_map(|b| reference.get(&b))
+        .filter(|(silent, _)| !silent)
+        .map(|(_, l)| *l)
+        .collect();
+    if bg.len() < 50 {
+        eprintln!(
+            "buddy: the unprocessed signal was silent while you were quiet; it can't be the reference"
+        );
+        return ExitCode::FAILURE;
+    }
+    let background = quantile(&bg, 0.5);
+    println!(
+        "\nRoom (unprocessed): {background:.1} dBFS. Speech = unprocessed frames 6 dB or more above that.\n"
+    );
+    println!(
+        "{:<15} {:<15} {:>13} {:>15} {:>13} {:>16}",
+        "", "mode", "speech lost", "first word late", "speech level", "quiet: silenced"
+    );
+    let mut ok = true;
+    for (name, from, to) in &windows {
+        let (b0, b1) = (bin(*from).unwrap_or(0), bin(*to).unwrap_or(0));
+        let speech: Vec<i64> = (b0..b1)
+            .filter(|b| {
+                reference
+                    .get(b)
+                    .is_some_and(|(s, l)| !s && *l > background + 6.0)
+            })
+            .collect();
+        if speech.len() < 10 {
+            println!(
+                "{name:<15} (too little speech in the unprocessed signal: was anything said?)"
+            );
+            ok = false;
+            continue;
+        }
+        let first = speech[0];
+        for (m, mode) in MODES.iter().enumerate() {
+            let map = &binned[m];
+            // Streams tick on their own phase, so a frame can land one bin
+            // off; look beside it before calling the speech lost.
+            let near = |b: &i64| {
+                map.get(b)
+                    .or_else(|| map.get(&(b - 1)))
+                    .or_else(|| map.get(&(b + 1)))
+            };
+            let lost = speech
+                .iter()
+                .filter(|b| near(b).is_none_or(|(s, _)| *s))
+                .count();
+            let first_here = (b0..b1).find(|b| map.get(b).is_some_and(|(s, _)| !s));
+            let late = first_here.map(|f| (f - first).max(0) * 20);
+            let levels: Vec<f64> = speech
+                .iter()
+                .filter_map(near)
+                .filter(|(s, _)| !s)
+                .map(|(_, l)| *l)
+                .collect();
+            let quiet_silenced = (q0..q1).filter(|b| near(b).is_none_or(|(s, _)| *s)).count();
+            println!(
+                "{:<15} {:<15} {:>12.0}% {:>15} {:>13} {:>15.0}%",
+                if m == 0 { *name } else { "" },
+                format!("{mode:?}"),
+                100.0 * lost as f64 / speech.len() as f64,
+                late.map_or("never".into(), |l| format!("{l} ms")),
+                if levels.is_empty() {
+                    "-".into()
+                } else {
+                    format!("{:.1} dBFS", quantile(&levels, 0.5))
+                },
+                100.0 * quiet_silenced as f64 / (q1 - q0).max(1) as f64
+            );
+        }
+        println!();
+    }
+    for (mic, _) in &mics {
+        let s = mic.stats();
+        if s.gaps > 0 || s.failures > 0 {
+            println!(
+                "note: {:?} stream: {} gaps, {} failures",
+                mic.info().device.name,
+                s.gaps,
+                s.failures
+            );
+        }
+    }
+    if let Some((model, usage)) = gemini {
+        // Each mode's own recording of the three phrases, as push-to-talk
+        // turns from 150 ms before each beep (what `voice talk` sends).
+        let turns: Vec<Vec<Vec<u8>>> = mics
+            .iter()
+            .map(|(_, frames)| {
+                let f = frames.lock().unwrap();
+                windows
+                    .iter()
+                    .map(|(_, from, to)| {
+                        let from = from
+                            .checked_sub(Duration::from_millis(150))
+                            .unwrap_or(*from);
+                        f.iter()
+                            .filter(|fr| fr.captured_at >= from && fr.captured_at < *to)
+                            .flat_map(|fr| fr.pcm.iter().flat_map(|v| v.to_le_bytes()))
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        drop(mics);
+        println!("What Gemini understood from each mode (one connection per mode):\n");
+        for (m, mode) in MODES.iter().enumerate() {
+            use std::io::Write;
+            print!("  sending {mode:?}...\r");
+            let _ = std::io::stdout().flush();
+            let t = Instant::now();
+            let result = heard_by_gemini(model, usage, &turns[m]);
+            tracing::info!(
+                ?mode,
+                secs = t.elapsed().as_secs_f64(),
+                "gemini transcripts"
+            );
+            match result {
+                Ok(heard) => {
+                    for (i, (name, _, _)) in windows.iter().enumerate() {
+                        println!(
+                            "{:<15} {:<15} {:?}",
+                            if i == 0 {
+                                format!("{mode:?}")
+                            } else {
+                                String::new()
+                            },
+                            name,
+                            heard.get(i).map_or("", |s| s.as_str())
+                        );
+                    }
+                    println!();
+                }
+                Err(e) => {
+                    eprintln!("buddy: {mode:?}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Sends each recording as one push-to-talk turn on one connection and
+/// returns Gemini's transcript of each.
+fn heard_by_gemini(model: &str, usage: &Path, turns: &[Vec<u8>]) -> Result<Vec<String>, String> {
+    use buddy_voice::{Event, Mode, Session, SessionConfig};
+    use std::time::Duration;
+
+    let key = stored_key().ok_or("no Gemini key")?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        let mut cfg = SessionConfig::new(
+            model,
+            key.expose(),
+            Mode::OnDemand {
+                keep_open: Duration::from_secs(20),
+            },
+        );
+        cfg.push_to_talk = true;
+        cfg.usage_file = Some(usage.to_owned());
+        // Only the transcripts matter: keep the replies short, so the test is quick.
+        cfg.system_instruction = Some(
+            "This is a microphone test. Reply to every message with only the word: okay.".into(),
+        );
+        let mut s = Session::start(cfg);
+        let mut out = Vec::new();
+        for pcm in turns {
+            s.activity_start();
+            for frame in pcm.chunks(640) {
+                s.audio(frame.to_vec());
+            }
+            s.activity_end();
+            let mut heard = String::new();
+            loop {
+                let e = tokio::time::timeout(Duration::from_secs(30), s.next_event())
+                    .await
+                    .map_err(|_| "no answer within 30 s".to_owned())?
+                    .ok_or("the session ended")?;
+                match e {
+                    Event::Heard(t) => heard.push_str(&t),
+                    Event::TurnComplete => break,
+                    Event::Lost(w) => return Err(w),
+                    _ => {}
+                }
+            }
+            out.push(heard.trim().to_owned());
+        }
+        s.close().await;
+        Ok(out)
+    })
 }

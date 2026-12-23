@@ -227,7 +227,11 @@ fn open_stream(
             rate: cfg.rate,
             buffer: cfg.buffer,
             loopback: false,
-            communications: cfg.communications,
+            processing: if cfg.communications {
+                stream::Processing::Communications
+            } else {
+                stream::Processing::Default
+            },
         },
     )?;
     // SAFETY: the render service of an initialised render client.

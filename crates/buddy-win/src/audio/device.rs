@@ -100,6 +100,25 @@ pub(crate) fn describe(dev: &IMMDevice) -> Result<Device, AudioError> {
     Ok(Device { id, name })
 }
 
+/// Whether the device can give its raw, unprocessed signal (`None`: it doesn't say).
+pub(crate) fn raw_supported(dev: &IMMDevice) -> Option<bool> {
+    // System.Devices.AudioDevice.RawProcessingSupported (propkey.h).
+    const RAW: PROPERTYKEY = PROPERTYKEY {
+        fmtid: windows::core::GUID::from_u128(0x8943b373_388c_4395_b557_bc6dbaffafdb),
+        pid: 2,
+    };
+    // SAFETY: read-only property store of a live device; the PROPVARIANT owns
+    // its value and frees it on drop.
+    unsafe {
+        let v = dev.OpenPropertyStore(STGM_READ).ok()?.GetValue(&RAW).ok()?;
+        if v.is_empty() {
+            None
+        } else {
+            bool::try_from(&v).ok()
+        }
+    }
+}
+
 /// The default communications device for `flow`, or why there is none.
 pub fn default_device(flow: Flow) -> Result<Device, AudioError> {
     let _mta = Mta::enter().ctx("COM")?;

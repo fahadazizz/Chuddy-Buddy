@@ -5,6 +5,7 @@
 mod helper;
 mod logging;
 mod see;
+mod talk;
 mod voice;
 mod watch;
 
@@ -14,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, bail};
-use buddy_core::config::DEFAULT_TOML;
+use buddy_core::config::{DEFAULT_TOML, MicProcessing};
 use buddy_core::{Config, ConfigError, StopReason, Supervisor};
 use buddy_win::{HotkeyError, HotkeyThread, InstanceError, SingleInstance};
 use clap::{Parser, Subcommand};
@@ -112,6 +113,14 @@ enum KeyAction {
     Delete { service: voice::Service },
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum MicArg {
+    Default,
+    Communications,
+    Speech,
+    Unprocessed,
+}
+
 #[derive(Debug, Subcommand)]
 enum VoiceAction {
     /// Connect, set up the model, ask for one spoken word, and report timings.
@@ -122,6 +131,35 @@ enum VoiceAction {
     },
     /// Check the microphone: stay quiet, then speak; hear back what Buddy heard.
     MicTest,
+    /// Talk to Buddy: hold the talk key (Right Ctrl) alone, speak, release.
+    Talk {
+        /// Microphone processing for this run, instead of buddy.toml's
+        /// `mic_processing`.
+        #[arg(long, value_enum)]
+        mic: Option<MicArg>,
+    },
+    /// Compare Windows' microphone processing modes on the same speech: all
+    /// four record at once while you talk; nothing is sent anywhere.
+    MicCompare {
+        /// Also send each mode's recording to Gemini and compare what it
+        /// understood (4 connections, one per mode).
+        #[arg(long)]
+        gemini: bool,
+    },
+    /// Check push-to-talk against Gemini without the key: a question spoken
+    /// by Windows' offline voice is sent as one push-to-talk turn (1 connection).
+    SpeechCheck {
+        /// The question to speak (default: a sum with a one-word answer).
+        #[arg(long)]
+        question: Option<String>,
+        /// Send `buddy voice talk`'s system instruction too.
+        #[arg(long)]
+        system: bool,
+        /// End the turn right after the last word, as a person releasing
+        /// the key does, instead of after the voice's trailing silence.
+        #[arg(long)]
+        trim: bool,
+    },
     /// Check that a conversation survives a closed connection: tell Gemini a
     /// word, let the connection close, reconnect and ask for it (2 connections).
     Check,
@@ -193,7 +231,7 @@ fn main() -> ExitCode {
                 Ok(p) => p,
                 Err(e) => return fail(exit::OTHER, &e),
             };
-            let _logging = match logging::init(config.log.level, &log_dir) {
+            let _logging = match logging::init(config.log.level, &log_dir, logging::Console::All) {
                 Ok(l) => l,
                 Err(e) => return fail(exit::OTHER, &format!("{e:#}")),
             };
@@ -206,15 +244,64 @@ fn main() -> ExitCode {
             KeyAction::Delete { service } => voice::key_delete(service),
         },
         Command::Voice { action } => {
-            let voice = match Config::load(&config_path) {
-                Ok(c) => c.voice,
-                Err(ConfigError::NotFound(_)) => Config::default().voice,
+            let config = match Config::load(&config_path) {
+                Ok(c) => c,
+                Err(ConfigError::NotFound(_)) => Config::default(),
                 Err(e) => return fail(exit::BAD_CONFIG, &e),
             };
+            let log_dir = match cli
+                .log_dir
+                .map_or_else(|| known_folder("LOCALAPPDATA", &["Buddy", "logs"]), Ok)
+            {
+                Ok(p) => p,
+                Err(e) => return fail(exit::OTHER, &e),
+            };
+            let _logging =
+                match logging::init(config.log.level, &log_dir, logging::Console::Warnings) {
+                    Ok(l) => l,
+                    Err(e) => return fail(exit::OTHER, &format!("{e:#}")),
+                };
+            let voice = config.voice;
             match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
                 Ok(usage) => match action {
                     VoiceAction::Probe { play } => voice::probe(&voice.model, &usage, play),
                     VoiceAction::MicTest => voice::mic_test(),
+                    VoiceAction::MicCompare { gemini } => voice::mic_compare(
+                        gemini.then_some((voice.model.as_str(), usage.as_path())),
+                    ),
+                    VoiceAction::SpeechCheck {
+                        question,
+                        system,
+                        trim,
+                    } => {
+                        voice::speech_check(&voice.model, &usage, question.as_deref(), system, trim)
+                    }
+                    VoiceAction::Talk { mic } => {
+                        let mut voice = voice;
+                        if let Some(m) = mic {
+                            voice.mic_processing = match m {
+                                MicArg::Default => MicProcessing::Default,
+                                MicArg::Communications => MicProcessing::Communications,
+                                MicArg::Speech => MicProcessing::Speech,
+                                MicArg::Unprocessed => MicProcessing::Unprocessed,
+                            };
+                        }
+                        // One Buddy per session: two would both hear the talk key.
+                        let _instance = match SingleInstance::acquire() {
+                            Ok(i) => i,
+                            Err(InstanceError::AlreadyRunning) => {
+                                return fail(
+                                    exit::ALREADY_RUNNING,
+                                    &"Buddy is already running (another window may have it open)",
+                                );
+                            }
+                            Err(e) => return fail(exit::OTHER, &e),
+                        };
+                        match voice::stored_key() {
+                            Some(key) => talk::talk(&voice, key.expose(), &usage),
+                            None => ExitCode::FAILURE,
+                        }
+                    }
                     VoiceAction::Check => voice::check(&voice.model, &usage),
                 },
                 Err(e) => fail(exit::OTHER, &e),
@@ -268,7 +355,7 @@ fn run(config_path: &Path, log_dir: &Path, simulate_load: bool) -> ExitCode {
         Err(ConfigError::NotFound(_)) => (Config::default(), false),
         Err(e) => return fail(exit::BAD_CONFIG, &e),
     };
-    let logging = match logging::init(config.log.level, log_dir) {
+    let logging = match logging::init(config.log.level, log_dir, logging::Console::All) {
         Ok(l) => l,
         Err(e) => return fail(exit::OTHER, &format!("{e:#}")),
     };

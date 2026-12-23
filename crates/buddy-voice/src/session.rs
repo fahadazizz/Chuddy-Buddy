@@ -58,7 +58,10 @@ pub struct SessionConfig {
     pub backoff: Vec<Duration>,
     pub connect_within: Duration,
     pub setup_within: Duration,
-    /// Microphone audio older than this when it could be sent is dropped.
+    /// Without push-to-talk (the server listens for speech itself),
+    /// microphone audio older than this when it could be sent is dropped, so
+    /// the server doesn't hear the past as if it were now. With push-to-talk
+    /// nothing is dropped: the turn is marked, and late words beat lost words.
     pub stale_audio: Duration,
     /// Where connections are counted per day; `None` to not count.
     pub usage_file: Option<PathBuf>,
@@ -234,6 +237,18 @@ impl Drop for Session {
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// The push-to-talk turn in progress, kept until Gemini has answered it, so
+/// a new connection (drop, hand-over) can be given all of it: a resumed
+/// connection never saw this turn's start, and audio sent to a connection
+/// that died may never have been heard.
+struct Turn {
+    /// The connection that has this turn so far (0: none yet).
+    link: u32,
+    audio: Vec<ClientMessage>,
+    /// The person released the key (`activityEnd` was sent).
+    ended: bool,
+}
+
 struct Link {
     id: u32,
     sink: SplitSink<Socket, Message>,
@@ -266,6 +281,7 @@ struct Manager {
     last_sent: Instant,
     last_activity: Instant,
     in_turn: bool,
+    turn: Option<Turn>,
     go_away_by: Option<Instant>,
 }
 
@@ -283,6 +299,7 @@ impl Manager {
             last_sent: Instant::now(),
             last_activity: Instant::now(),
             in_turn: false,
+            turn: None,
             go_away_by: None,
         }
     }
@@ -332,7 +349,7 @@ impl Manager {
     async fn command(&mut self, c: Cmd) {
         let msg = match c {
             Cmd::Audio(at, pcm) => {
-                if at.elapsed() > self.cfg.stale_audio {
+                if !self.cfg.push_to_talk && at.elapsed() > self.cfg.stale_audio {
                     // 16 kHz, 2 bytes a sample.
                     self.emit(Event::DroppedAudio(Duration::from_secs_f64(
                         pcm.len() as f64 / 32_000.0,
@@ -352,14 +369,99 @@ impl Manager {
         {
             self.in_turn = true;
         }
+        if let ClientMessage::RealtimeInput(r) = &msg
+            && self.cfg.push_to_talk
+            && (r.activity_start.is_some() || r.activity_end.is_some() || r.audio.is_some())
+        {
+            self.turn_input(msg).await;
+            return;
+        }
         if let Err(why) = self.send(&msg).await {
             self.recover(why).await;
-            // Text and markers are small and still current: send them now.
-            if self.link.is_some()
-                && !matches!(&msg, ClientMessage::RealtimeInput(r) if r.audio.is_some())
-            {
+            // Resend after recovering: text and markers always; audio only
+            // with push-to-talk (without it, audio that waited is stale).
+            let is_audio = matches!(&msg, ClientMessage::RealtimeInput(r) if r.audio.is_some());
+            if self.link.is_some() && (self.cfg.push_to_talk || !is_audio) {
                 let _ = self.send(&msg).await;
             }
+        }
+    }
+
+    /// A push-to-talk message: kept with its turn, and sent so the current
+    /// connection always has the whole turn from its start.
+    async fn turn_input(&mut self, msg: ClientMessage) {
+        let ClientMessage::RealtimeInput(r) = &msg else {
+            return;
+        };
+        if r.activity_start.is_some() {
+            self.turn = Some(Turn {
+                link: 0,
+                audio: Vec::new(),
+                ended: false,
+            });
+        } else {
+            let Some(t) = self.turn.as_mut() else {
+                // Audio or an end without a start: nothing to attach it to.
+                if r.audio.is_some() {
+                    let _ = self.send(&msg).await;
+                }
+                return;
+            };
+            if r.audio.is_some() {
+                t.audio.push(msg.clone());
+            } else {
+                t.ended = true;
+            }
+        }
+        let current = self.link.as_ref().map_or(0, |l| l.id);
+        let result = if self.turn.as_ref().is_some_and(|t| t.link == current) {
+            self.send(&msg).await
+        } else {
+            self.replay_turn().await
+        };
+        if let Err(why) = result {
+            self.recover(why).await;
+            if self.link.is_some() && self.turn.as_ref().is_some_and(|t| !t.ended) {
+                let _ = self.replay_turn().await;
+            }
+        }
+    }
+
+    /// Gives the current connection the whole turn so far.
+    async fn replay_turn(&mut self) -> Result<(), String> {
+        let Some(t) = self.turn.take() else {
+            return Ok(());
+        };
+        let current = self.link.as_ref().map_or(0, |l| l.id);
+        if t.link != 0 && t.link != current {
+            tracing::info!(
+                frames = t.audio.len(),
+                "the connection changed mid-turn; giving the new one the whole turn"
+            );
+        }
+        let mut result = self.send(&ClientMessage::activity_start()).await;
+        for a in &t.audio {
+            if result.is_err() {
+                break;
+            }
+            result = self.send(a).await;
+        }
+        if t.ended && result.is_ok() {
+            result = self.send(&ClientMessage::activity_end()).await;
+            self.in_turn = true;
+        }
+        self.turn = Some(Turn {
+            link: if result.is_ok() { current } else { 0 },
+            ..t
+        });
+        result
+    }
+
+    /// After a new connection: a finished turn still waiting for its answer
+    /// is asked again there.
+    async fn after_new_link(&mut self) {
+        if self.turn.as_ref().is_some_and(|t| t.ended) {
+            let _ = self.replay_turn().await;
         }
     }
 
@@ -413,6 +515,10 @@ impl Manager {
             }
             if c.turn_complete {
                 self.in_turn = false;
+                // Answered: the turn needn't be kept any more.
+                if self.turn.as_ref().is_some_and(|t| t.ended) {
+                    self.turn = None;
+                }
                 self.emit(Event::TurnComplete);
             }
         }
@@ -487,6 +593,7 @@ impl Manager {
                 }
                 tracing::info!(connection, "handed over to the next connection");
                 self.emit(Event::HandedOver { connection });
+                self.after_new_link().await;
             }
             Err(ConnectFail::Refused(e) | ConnectFail::Network(e)) => {
                 // Keep the old one; when it ends, the normal recovery runs.
@@ -504,8 +611,11 @@ impl Manager {
             self.emit(Event::TurnLost);
         }
         self.go_away_by = None;
-        if self.cfg.mode == Mode::Always || self.handle.is_some() {
-            self.reconnect(&why).await;
+        // A turn not yet answered is never given up silently.
+        if self.cfg.mode == Mode::Always || self.handle.is_some() || self.turn.is_some() {
+            if self.reconnect(&why).await {
+                self.after_new_link().await;
+            }
         } else {
             self.emit(Event::Closed);
         }

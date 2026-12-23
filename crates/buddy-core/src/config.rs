@@ -36,6 +36,21 @@ model = "gemini-4-live"
 # connected (faster first answer; uses the connection while idle).
 connection = "on_demand"
 keep_open_seconds = 90
+# Hold this key alone to talk; release to send. "right_ctrl" or "right_shift".
+# Any other key or mouse button while it is held means a shortcut: Buddy
+# does nothing. Listening starts after `talk_hold_ms` (150 to 1000); what
+# you said from the moment you pressed still counts.
+talk_key = "right_ctrl"
+talk_hold_ms = 300
+# What Windows does to the microphone's sound: "speech" (processing made for
+# speech recognition), "unprocessed" (the device's raw signal, where it
+# supports that), "default" (the device's own effects) or "communications"
+# (voice-call processing: echo cancellation where offered, noise
+# suppression). Measured on a Conexant headset mic: "default" and
+# "communications" gated quiet sound and cut the start of words (9-13% of
+# speech lost, "Rust" heard as "Russia"); "speech" and "unprocessed" lost
+# nothing. `buddy voice mic-compare --gemini` measures them on your mic.
+mic_processing = "speech"
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -57,6 +72,39 @@ pub struct Voice {
     /// `on_demand` only: quiet seconds before closing, 10–600.
     #[serde(deserialize_with = "keep_open")]
     pub keep_open_seconds: u32,
+    pub talk_key: TalkKey,
+    /// Milliseconds the talk key is held alone before listening starts, 150–1000.
+    #[serde(deserialize_with = "talk_hold")]
+    pub talk_hold_ms: u32,
+    pub mic_processing: MicProcessing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicProcessing {
+    Default,
+    Communications,
+    Speech,
+    Unprocessed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TalkKey {
+    RightCtrl,
+    RightShift,
+}
+
+fn talk_hold<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    use serde::de::Error;
+    let ms = u32::deserialize(d)?;
+    if (150..=1000).contains(&ms) {
+        Ok(ms)
+    } else {
+        Err(D::Error::custom(format!(
+            "talk_hold_ms = {ms}: use 150 to 1000"
+        )))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +120,9 @@ impl Default for Voice {
             model: "gemini-4-live".into(),
             connection: Connection::OnDemand,
             keep_open_seconds: 90,
+            talk_key: TalkKey::RightCtrl,
+            talk_hold_ms: 300,
+            mic_processing: MicProcessing::Speech,
         }
     }
 }
@@ -234,6 +285,13 @@ mod tests {
         let c = parse("[voice]\nconnection = \"always\"\nkeep_open_seconds = 30\n").unwrap();
         assert_eq!(c.voice.connection, Connection::Always);
         assert_eq!(c.voice.keep_open_seconds, 30);
+        let c = parse("[voice]\ntalk_key = \"right_shift\"\ntalk_hold_ms = 500\n").unwrap();
+        assert_eq!(
+            (c.voice.talk_key, c.voice.talk_hold_ms),
+            (TalkKey::RightShift, 500)
+        );
+        let c = parse("[voice]\nmic_processing = \"unprocessed\"\n").unwrap();
+        assert_eq!(c.voice.mic_processing, MicProcessing::Unprocessed);
         assert_eq!(c.voice.model, "gemini-4-live");
     }
 
@@ -250,6 +308,9 @@ mod tests {
             "[voice]\nconnection = \"sometimes\"\n",
             "[voice]\nkeep_open_seconds = 5\n",
             "[voice]\nkeep_open_seconds = 601\n",
+            "[voice]\ntalk_key = \"fn\"\n",
+            "[voice]\ntalk_hold_ms = 100\n",
+            "[voice]\nmic_processing = \"loud\"\n",
             "not toml at all = = =",
         ] {
             let err = parse(bad).unwrap_err();

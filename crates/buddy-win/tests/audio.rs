@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use buddy_win::audio::signal::{amplitude_at, dbfs, echo_fit, envelope, quantile, rms, tone};
 use buddy_win::audio::{
-    Flow, Mic, MicConfig, MicFrame, Source, Speaker, SpeakerConfig, default_device, speaker_volume,
-    synthesize,
+    Flow, Mic, MicConfig, MicFrame, Processing, Source, Speaker, SpeakerConfig, default_device,
+    speaker_volume, synthesize,
 };
 
 type Frames = Arc<Mutex<Vec<(MicFrame, Instant)>>>;
@@ -28,10 +28,19 @@ fn record(cfg: MicConfig) -> (Mic, Frames) {
     (mic, frames)
 }
 
+/// The mic mode these older measurements compare: voice-call processing or not.
+fn mode(communications: bool) -> Processing {
+    if communications {
+        Processing::Communications
+    } else {
+        Processing::Default
+    }
+}
+
 fn loopback() -> (Mic, Frames) {
     record(MicConfig {
         source: Source::Loopback,
-        communications: false,
+        processing: Processing::Default,
         ..MicConfig::default()
     })
 }
@@ -330,7 +339,7 @@ fn echo_from_speaker_to_microphone_is_measured() {
     for communications in [false, true, false, true] {
         let (_lb, lb) = loopback();
         let (mic, mf) = record(MicConfig {
-            communications,
+            processing: mode(communications),
             ..MicConfig::default()
         });
         let spk = Speaker::start(SpeakerConfig {
@@ -463,7 +472,7 @@ fn echo_from_speaker_to_microphone_is_measured() {
 fn microphone_background_second_by_second() {
     for communications in [false, true] {
         let (mic, frames) = record(MicConfig {
-            communications,
+            processing: mode(communications),
             ..MicConfig::default()
         });
         let t0 = Instant::now();
@@ -551,7 +560,7 @@ fn onset_ms(f: &[(MicFrame, Instant)], opened: Instant) -> (f64, f64, f64) {
 fn microphone_start_up_silence_is_measured() {
     for communications in [false, true] {
         let cfg = MicConfig {
-            communications,
+            processing: mode(communications),
             ..MicConfig::default()
         };
         let mut cold = Vec::new();
@@ -599,7 +608,7 @@ fn microphone_first_seconds_profile() {
             std::thread::sleep(Duration::from_millis(1500));
             let opened = Instant::now();
             let (mic, f) = record(MicConfig {
-                communications,
+                processing: mode(communications),
                 ..MicConfig::default()
             });
             std::thread::sleep(Duration::from_millis(3000));
@@ -620,5 +629,106 @@ fn microphone_first_seconds_profile() {
                 profile.join(" ")
             );
         }
+    }
+}
+
+/// How often each processing mode turns the room into digital silence (a
+/// noise gate), and how loud the room is. The gate matters: in real use it
+/// cut quiet speech ("testing one two three" came out as "wrestling").
+/// Run in a quiet room; nothing is played.
+#[test]
+#[ignore = "uses the real microphone; plays nothing; diagnostic"]
+fn microphone_processing_modes_compared() {
+    let modes = [
+        Processing::Default,
+        Processing::Communications,
+        Processing::Speech,
+        Processing::Unprocessed,
+    ];
+    println!(
+        "\n{:<16} {:>8} {:>9} {:>9} {:>9}  raw supported",
+        "mode", "frames", "silence", "room p50", "room p90"
+    );
+    // Two rounds, alternating, so a change in the room can't pose as a mode difference.
+    for _round in 0..2 {
+        for processing in modes {
+            let (mic, frames) = record(MicConfig {
+                processing,
+                ..MicConfig::default()
+            });
+            // Past the start-up mute (0.7 s measured).
+            std::thread::sleep(Duration::from_millis(1500));
+            frames.lock().unwrap().clear();
+            std::thread::sleep(Duration::from_secs(6));
+            let f = frames.lock().unwrap().clone();
+            let info = mic.info();
+            drop(mic);
+            let silent = f
+                .iter()
+                .filter(|(fr, _)| buddy_win::audio::signal::is_digital_silence(&fr.pcm))
+                .count();
+            let levels: Vec<f64> = f
+                .iter()
+                .filter(|(fr, _)| !buddy_win::audio::signal::is_digital_silence(&fr.pcm))
+                .map(|(fr, _)| dbfs(rms(&fr.pcm)))
+                .collect();
+            let (p50, p90) = if levels.is_empty() {
+                (f64::NAN, f64::NAN)
+            } else {
+                (quantile(&levels, 0.5), quantile(&levels, 0.9))
+            };
+            println!(
+                "{:<16} {:>8} {:>8.0}% {:>9.1} {:>9.1}  {:?}",
+                format!("{processing:?}"),
+                f.len(),
+                100.0 * silent as f64 / f.len().max(1) as f64,
+                p50,
+                p90,
+                info.raw_supported
+            );
+            assert!(f.len() > 250, "frames keep coming in {processing:?}");
+        }
+    }
+}
+
+/// Whether another program opening the same microphone (in each processing
+/// mode) disturbs Buddy's open stream: in real use Buddy's capture was
+/// invalidated (0x88890004) and reopened while other streams came and went.
+#[test]
+#[ignore = "uses the real microphone; plays nothing; diagnostic"]
+fn another_stream_opening_the_microphone_disturbs_ours_or_not() {
+    let (ours, frames) = record(MicConfig::default());
+    std::thread::sleep(Duration::from_millis(1500));
+    println!("\nours: {:?} processing", MicConfig::default().processing);
+    for other in [
+        Processing::Default,
+        Processing::Communications,
+        Processing::Speech,
+        Processing::Unprocessed,
+    ] {
+        let before = ours.stats();
+        let n0 = frames.lock().unwrap().len();
+        let (theirs, _) = record(MicConfig {
+            processing: other,
+            ..MicConfig::default()
+        });
+        std::thread::sleep(Duration::from_secs(2));
+        drop(theirs);
+        std::thread::sleep(Duration::from_secs(2));
+        let after = ours.stats();
+        let f = frames.lock().unwrap();
+        let silent = f[n0..]
+            .iter()
+            .filter(|(fr, _)| buddy_win::audio::signal::is_digital_silence(&fr.pcm))
+            .count();
+        println!(
+            "another stream {:<15} ours: {} frames in 4 s, {} reopened, {} failures, {} gaps, {} silent frames",
+            format!("{other:?}:"),
+            f.len() - n0,
+            after.reopened - before.reopened,
+            after.failures - before.failures,
+            after.gaps - before.gaps,
+            silent
+        );
     }
 }

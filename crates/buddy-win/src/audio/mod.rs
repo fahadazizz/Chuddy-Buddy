@@ -20,7 +20,7 @@ mod tts;
 pub use device::{Device, Flow, default_device, speaker_volume};
 pub use mic::{Mic, MicConfig, MicFrame, MicInfo, MicStats, Source};
 pub use speaker::{Speaker, SpeakerConfig, SpeakerInfo, SpeakerStats};
-pub use stream::EchoControl;
+pub use stream::{EchoControl, Processing};
 pub use tts::{Speech, synthesize};
 
 /// Microphone rate Gemini Live takes.
