@@ -31,6 +31,11 @@ private = []
 # tier; gemini-live-1 allows 20 connections a day there. `buddy voice probe`
 # checks that the model answers.
 model = "gemini-4-live"
+# "on_demand": connect when you start talking, close after `keep_open_seconds`
+# of quiet; the next connection resumes the conversation. "always": stay
+# connected (faster first answer; uses the connection while idle).
+connection = "on_demand"
+keep_open_seconds = 90
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -48,13 +53,38 @@ pub struct Voice {
     /// A Gemini Live model ID, without the "models/" prefix.
     #[serde(deserialize_with = "model_id")]
     pub model: String,
+    pub connection: Connection,
+    /// `on_demand` only: quiet seconds before closing, 10–600.
+    #[serde(deserialize_with = "keep_open")]
+    pub keep_open_seconds: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Connection {
+    OnDemand,
+    Always,
 }
 
 impl Default for Voice {
     fn default() -> Self {
         Self {
             model: "gemini-4-live".into(),
+            connection: Connection::OnDemand,
+            keep_open_seconds: 90,
         }
+    }
+}
+
+fn keep_open<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    use serde::de::Error;
+    let s = u32::deserialize(d)?;
+    if (10..=600).contains(&s) {
+        Ok(s)
+    } else {
+        Err(D::Error::custom(format!(
+            "keep_open_seconds = {s}: use 10 to 600"
+        )))
     }
 }
 
@@ -201,6 +231,10 @@ mod tests {
         let c = parse("[hotkeys]\nstop = \"Pause\"\n[log]\nlevel = \"debug\"\n").unwrap();
         assert_eq!(c.hotkeys.stop.to_string(), "Pause");
         assert_eq!(c.log.level, LogLevel::Debug);
+        let c = parse("[voice]\nconnection = \"always\"\nkeep_open_seconds = 30\n").unwrap();
+        assert_eq!(c.voice.connection, Connection::Always);
+        assert_eq!(c.voice.keep_open_seconds, 30);
+        assert_eq!(c.voice.model, "gemini-4-live");
     }
 
     #[test]
@@ -213,6 +247,9 @@ mod tests {
             "[log]\nlevel = \"loud\"\n",
             "[voice]\nmodel = \"\"\n",
             "[voice]\nmodel = \"models/gemini x\"\n",
+            "[voice]\nconnection = \"sometimes\"\n",
+            "[voice]\nkeep_open_seconds = 5\n",
+            "[voice]\nkeep_open_seconds = 601\n",
             "not toml at all = = =",
         ] {
             let err = parse(bad).unwrap_err();

@@ -5,6 +5,7 @@
 //! that URL is never logged and the key is scrubbed from every error.
 
 pub mod protocol;
+pub mod session;
 pub mod usage;
 
 use std::path::Path;
@@ -13,7 +14,8 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
-use protocol::ServerMessage;
+use protocol::{ClientMessage, ServerMessage};
+pub use session::{Event, Mode, Session, SessionConfig};
 
 const CONNECT_WITHIN: Duration = Duration::from_secs(15);
 const SETUP_WITHIN: Duration = Duration::from_secs(15);
@@ -77,9 +79,13 @@ pub async fn probe(model: &str, key: &str, usage_file: &Path) -> Result<ProbeRep
     });
     tracing::info!(model, connect_ms = connect.as_millis(), "connected");
 
-    let send = |v: serde_json::Value| Message::text(v.to_string());
+    let send = |m: ClientMessage| {
+        Message::text(serde_json::to_string(&m).expect("client messages serialize"))
+    };
+    let mut cfg = SessionConfig::new(model, "", Mode::Always);
+    cfg.push_to_talk = false;
     let t1 = Instant::now();
-    ws.send(send(protocol::setup(model)))
+    ws.send(send(cfg.setup(None)))
         .await
         .map_err(|e| VoiceError::Connect(redact(&e.to_string(), key)))?;
     loop {
@@ -91,9 +97,11 @@ pub async fn probe(model: &str, key: &str, usage_file: &Path) -> Result<ProbeRep
     let setup = t1.elapsed();
 
     let t2 = Instant::now();
-    ws.send(send(protocol::text("Reply with exactly one word: ready.")))
-        .await
-        .map_err(|e| VoiceError::Connect(redact(&e.to_string(), key)))?;
+    ws.send(send(ClientMessage::text(
+        "Reply with exactly one word: ready.",
+    )))
+    .await
+    .map_err(|e| VoiceError::Connect(redact(&e.to_string(), key)))?;
     let mut first_audio = None;
     let mut bytes = 0usize;
     let mut said = String::new();

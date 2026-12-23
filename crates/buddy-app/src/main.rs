@@ -116,6 +116,9 @@ enum KeyAction {
 enum VoiceAction {
     /// Connect, set up the model, ask for one spoken word, and report timings.
     Probe,
+    /// Check that a conversation survives a closed connection: tell Gemini a
+    /// word, let the connection close, reconnect and ask for it (2 connections).
+    Check,
 }
 
 /// Distinct exit codes so scripts can tell failures apart.
@@ -196,16 +199,17 @@ fn main() -> ExitCode {
             KeyAction::Status { service } => voice::key_status(service),
             KeyAction::Delete { service } => voice::key_delete(service),
         },
-        Command::Voice {
-            action: VoiceAction::Probe,
-        } => {
-            let model = match Config::load(&config_path) {
-                Ok(c) => c.voice.model,
-                Err(ConfigError::NotFound(_)) => Config::default().voice.model,
+        Command::Voice { action } => {
+            let voice = match Config::load(&config_path) {
+                Ok(c) => c.voice,
+                Err(ConfigError::NotFound(_)) => Config::default().voice,
                 Err(e) => return fail(exit::BAD_CONFIG, &e),
             };
             match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
-                Ok(usage) => voice::probe(&model, &usage),
+                Ok(usage) => match action {
+                    VoiceAction::Probe => voice::probe(&voice.model, &usage),
+                    VoiceAction::Check => voice::check(&voice.model, &usage),
+                },
                 Err(e) => fail(exit::OTHER, &e),
             }
         }

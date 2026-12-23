@@ -1,39 +1,247 @@
 //! Gemini Live messages, as Google's Live API reference defines them
-//! (aistudio.google.com/api-reference/live, read 2026-12-23). Only the fields
-//! Buddy uses are typed; unknown fields are ignored, so additions on Google's
-//! side don't break the link.
+//! (aistudio.google.com/api-reference/live, read 2026-12-23). Every message
+//! Buddy sends is typed; every server message Buddy reads is typed, and
+//! unknown fields are ignored, so additions on Google's side don't break the
+//! link.
 
-use serde::Deserialize;
-use serde_json::{Value, json};
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub const ENDPOINT: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
-/// The first message of every session (and only the first).
-pub fn setup(model: &str) -> Value {
-    json!({
-        "setup": {
-            "model": format!("models/{model}"),
-            "generationConfig": { "responseModalities": ["AUDIO"] },
-            "outputAudioTranscription": {}
-        }
-    })
+/// Microphone audio as Gemini takes it.
+pub const INPUT_AUDIO: &str = "audio/pcm;rate=16000";
+
+// ------------------------------------------------------------ client → server
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ClientMessage {
+    /// The first message of every connection, and only the first.
+    Setup(Setup),
+    RealtimeInput(RealtimeInput),
+    ToolResponse(ToolResponse),
 }
 
-/// A typed message from the person, as the docs send text.
-pub fn text(t: &str) -> Value {
-    json!({ "realtimeInput": { "text": t } })
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Setup {
+    /// `models/{model}`.
+    pub model: String,
+    pub generation_config: GenerationConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_instruction: Option<Content>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realtime_input_config: Option<RealtimeInputConfig>,
+    /// Always sent, so the server keeps sending handles to resume with.
+    pub session_resumption: SessionResumption,
+    /// Always on: without it an audio session ends after 15 minutes.
+    pub context_window_compression: ContextWindowCompression,
+    pub input_audio_transcription: Empty,
+    pub output_audio_transcription: Empty,
 }
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerationConfig {
+    pub response_modalities: Vec<String>,
+}
+
+impl Default for GenerationConfig {
+    fn default() -> Self {
+        Self {
+            response_modalities: vec!["AUDIO".into()],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RealtimeInputConfig {
+    /// Off for push-to-talk: Buddy marks speech with activityStart/End.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automatic_activity_detection: Option<ActivityDetection>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityDetection {
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionResumption {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextWindowCompression {
+    pub sliding_window: Empty,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct Empty {}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RealtimeInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio: Option<Blob>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity_start: Option<Empty>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity_end: Option<Empty>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolResponse {
+    pub function_responses: Vec<FunctionResponse>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FunctionResponse {
+    pub id: String,
+    pub name: String,
+    pub response: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduling: Option<Scheduling>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Scheduling {
+    Interrupt,
+    WhenIdle,
+    Silent,
+}
+
+impl ClientMessage {
+    pub fn text(t: impl Into<String>) -> Self {
+        Self::RealtimeInput(RealtimeInput {
+            text: Some(t.into()),
+            ..Default::default()
+        })
+    }
+
+    /// 16 kHz 16-bit mono PCM, little-endian.
+    pub fn audio(pcm: &[u8]) -> Self {
+        Self::RealtimeInput(RealtimeInput {
+            audio: Some(Blob {
+                mime_type: INPUT_AUDIO.into(),
+                data: base64::engine::general_purpose::STANDARD.encode(pcm),
+            }),
+            ..Default::default()
+        })
+    }
+
+    pub fn activity_start() -> Self {
+        Self::RealtimeInput(RealtimeInput {
+            activity_start: Some(Empty {}),
+            ..Default::default()
+        })
+    }
+
+    pub fn activity_end() -> Self {
+        Self::RealtimeInput(RealtimeInput {
+            activity_end: Some(Empty {}),
+            ..Default::default()
+        })
+    }
+
+    /// What the log may say about it: never audio, never the text itself.
+    pub fn kind(&self) -> String {
+        match self {
+            Self::Setup(s) => format!(
+                "setup {} (resume {})",
+                s.model,
+                s.session_resumption.handle.is_some()
+            ),
+            Self::RealtimeInput(r) => {
+                if let Some(a) = &r.audio {
+                    format!("audio {} bytes", decoded_len(&a.data))
+                } else if let Some(t) = &r.text {
+                    format!("text {} chars", t.chars().count())
+                } else if r.activity_start.is_some() {
+                    "activity start".into()
+                } else if r.activity_end.is_some() {
+                    "activity end".into()
+                } else {
+                    "realtime input".into()
+                }
+            }
+            Self::ToolResponse(t) => format!("tool response x{}", t.function_responses.len()),
+        }
+    }
+}
+
+// ------------------------------------------------------------ both directions
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Content {
+    #[serde(default)]
+    pub parts: Vec<Part>,
+}
+
+impl Content {
+    pub fn text(t: impl Into<String>) -> Self {
+        Self {
+            parts: vec![Part {
+                text: Some(t.into()),
+                inline_data: None,
+            }],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Part {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inline_data: Option<Blob>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Blob {
+    #[serde(default)]
+    pub mime_type: String,
+    /// Base64.
+    #[serde(default)]
+    pub data: String,
+}
+
+impl Blob {
+    pub fn decode(&self) -> Option<Vec<u8>> {
+        base64::engine::general_purpose::STANDARD
+            .decode(&self.data)
+            .ok()
+    }
+}
+
+// ------------------------------------------------------------ server → client
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerMessage {
     pub setup_complete: Option<Value>,
     pub server_content: Option<ServerContent>,
+    pub tool_call: Option<ToolCall>,
+    pub tool_call_cancellation: Option<ToolCallCancellation>,
     pub go_away: Option<GoAway>,
+    pub session_resumption_update: Option<ResumptionUpdate>,
     pub usage_metadata: Option<Usage>,
-    pub tool_call: Option<Value>,
-    pub tool_call_cancellation: Option<Value>,
-    pub session_resumption_update: Option<Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -51,37 +259,56 @@ pub struct ServerContent {
 }
 
 #[derive(Debug, Default, Deserialize)]
-pub struct Content {
-    #[serde(default)]
-    pub parts: Vec<Part>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Part {
-    pub inline_data: Option<Blob>,
-    pub text: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Blob {
-    #[serde(default)]
-    pub mime_type: String,
-    /// Base64.
-    #[serde(default)]
-    pub data: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
 pub struct Transcription {
     pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCall {
+    #[serde(default)]
+    pub function_calls: Vec<FunctionCall>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct FunctionCall {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub args: Value,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ToolCallCancellation {
+    #[serde(default)]
+    pub ids: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GoAway {
+    /// A protobuf duration such as "50s" or "0.5s".
     pub time_left: Option<String>,
+}
+
+impl GoAway {
+    pub fn time_left(&self) -> Option<std::time::Duration> {
+        let t = self.time_left.as_deref()?.trim().strip_suffix('s')?;
+        t.parse::<f64>()
+            .ok()
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .map(std::time::Duration::from_secs_f64)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumptionUpdate {
+    pub new_handle: Option<String>,
+    #[serde(default)]
+    pub resumable: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -103,15 +330,60 @@ pub fn decoded_len(b64: &str) -> usize {
 mod tests {
     use super::*;
 
+    fn json(m: &ClientMessage) -> Value {
+        serde_json::to_value(m).unwrap()
+    }
+
     #[test]
-    fn setup_and_text_have_the_documented_shape() {
-        let s = setup("gemini-4-live");
+    fn client_messages_have_the_documented_shape() {
+        let s = json(&ClientMessage::Setup(Setup {
+            model: "models/gemini-4-live".into(),
+            session_resumption: SessionResumption {
+                handle: Some("h1".into()),
+            },
+            ..Default::default()
+        }));
         assert_eq!(s["setup"]["model"], "models/gemini-4-live");
         assert_eq!(
             s["setup"]["generationConfig"]["responseModalities"][0],
             "AUDIO"
         );
-        assert_eq!(text("hi")["realtimeInput"]["text"], "hi");
+        assert_eq!(s["setup"]["sessionResumption"]["handle"], "h1");
+        assert!(s["setup"]["contextWindowCompression"]["slidingWindow"].is_object());
+        assert!(s["setup"]["outputAudioTranscription"].is_object());
+        assert!(s["setup"].get("tools").is_none());
+
+        assert_eq!(
+            json(&ClientMessage::text("hi"))["realtimeInput"]["text"],
+            "hi"
+        );
+        let a = json(&ClientMessage::audio(&[1, 2, 3]));
+        assert_eq!(a["realtimeInput"]["audio"]["mimeType"], INPUT_AUDIO);
+        assert_eq!(a["realtimeInput"]["audio"]["data"], "AQID");
+        assert!(
+            json(&ClientMessage::activity_start())["realtimeInput"]["activityStart"].is_object()
+        );
+        let r = json(&ClientMessage::ToolResponse(ToolResponse {
+            function_responses: vec![FunctionResponse {
+                id: "1".into(),
+                name: "get_time".into(),
+                response: serde_json::json!({"time": "10:00"}),
+                scheduling: Some(Scheduling::WhenIdle),
+            }],
+        }));
+        assert_eq!(
+            r["toolResponse"]["functionResponses"][0]["scheduling"],
+            "WHEN_IDLE"
+        );
+    }
+
+    #[test]
+    fn logged_kinds_never_carry_content() {
+        assert_eq!(
+            ClientMessage::text("my secret plan").kind(),
+            "text 14 chars"
+        );
+        assert_eq!(ClientMessage::audio(&[0; 320]).kind(), "audio 320 bytes");
     }
 
     #[test]
@@ -125,18 +397,22 @@ mod tests {
         .unwrap();
         let c = m.server_content.unwrap();
         let blob = c.model_turn.unwrap().parts.remove(0).inline_data.unwrap();
-        assert_eq!(blob.mime_type, "audio/pcm;rate=24000");
-        assert_eq!(decoded_len(&blob.data), 3);
+        assert_eq!(blob.decode().unwrap(), vec![0, 0, 0]);
         assert_eq!(
             c.output_transcription.unwrap().text.as_deref(),
             Some("ready")
         );
         let m: ServerMessage = serde_json::from_str(
-            r#"{"serverContent":{"turnComplete":true},"usageMetadata":{"totalTokenCount":42}}"#,
+            r#"{"toolCall":{"functionCalls":[{"id":"7","name":"stop","args":{}}]},"goAway":{"timeLeft":"50s"},"sessionResumptionUpdate":{"newHandle":"h2","resumable":true}}"#,
         )
         .unwrap();
-        assert!(m.server_content.unwrap().turn_complete);
-        assert_eq!(m.usage_metadata.unwrap().total_token_count, Some(42));
+        assert_eq!(m.tool_call.unwrap().function_calls[0].name, "stop");
+        assert_eq!(
+            m.go_away.unwrap().time_left(),
+            Some(std::time::Duration::from_secs(50))
+        );
+        let u = m.session_resumption_update.unwrap();
+        assert_eq!((u.new_handle.as_deref(), u.resumable), (Some("h2"), true));
     }
 
     #[test]

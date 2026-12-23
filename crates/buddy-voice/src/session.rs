@@ -1,0 +1,735 @@
+//! The session manager: one conversation with Gemini Live that survives
+//! Google's connection limits and the network.
+//!
+//! - Google ends every connection after about an hour and warns first
+//!   (`goAway`). Buddy finishes the reply in progress, opens the next
+//!   connection with the latest resumption handle, and only then closes the
+//!   old one, so the conversation carries over.
+//! - A dropped connection is resumed with back-off. If the server refuses the
+//!   handle, a fresh session starts and that is reported, never hidden.
+//! - `Always` keeps the connection up and sends a little silence before
+//!   Gemini's idle limit (WebSocket pings don't count as input). `OnDemand`
+//!   connects at the first input and closes after a quiet spell, keeping the
+//!   handle so the next connection resumes the conversation.
+//! - Microphone audio that waited too long (during a reconnect) is dropped
+//!   and reported, not sent seconds late.
+//!
+//! Nothing here logs audio, text or the key.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use futures_util::stream::SplitSink;
+use futures_util::{SinkExt, StreamExt};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::protocol::{
+    ActivityDetection, ClientMessage, Content, FunctionCall, FunctionResponse, RealtimeInputConfig,
+    ServerMessage, SessionResumption, Setup, ToolResponse,
+};
+use crate::{VoiceError, redact, usage};
+
+/// How the connection is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Connect at the first input; close after `keep_open` with nothing said.
+    OnDemand { keep_open: Duration },
+    /// Stay connected; keep it alive with silence.
+    Always,
+}
+
+#[derive(Clone)]
+pub struct SessionConfig {
+    pub endpoint: String,
+    pub model: String,
+    pub key: String,
+    pub mode: Mode,
+    pub system_instruction: Option<String>,
+    /// Tool declarations, as Gemini takes them.
+    pub tools: Vec<serde_json::Value>,
+    /// Buddy marks speech itself (activityStart/End) instead of the server's VAD.
+    pub push_to_talk: bool,
+    /// In `Always` mode, send silence when nothing was sent for this long.
+    /// Gemini closes an idle connection after 120 s.
+    pub keepalive_after: Duration,
+    /// Waits between reconnect attempts; their number is the attempt limit.
+    pub backoff: Vec<Duration>,
+    pub connect_within: Duration,
+    pub setup_within: Duration,
+    /// Microphone audio older than this when it could be sent is dropped.
+    pub stale_audio: Duration,
+    /// Where connections are counted per day; `None` to not count.
+    pub usage_file: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for SessionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionConfig")
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("key", &"***")
+            .field("mode", &self.mode)
+            .field("push_to_talk", &self.push_to_talk)
+            .field("keepalive_after", &self.keepalive_after)
+            .field("backoff", &self.backoff)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionConfig {
+    pub fn new(model: impl Into<String>, key: impl Into<String>, mode: Mode) -> Self {
+        Self {
+            endpoint: crate::protocol::ENDPOINT.into(),
+            model: model.into(),
+            key: key.into(),
+            mode,
+            system_instruction: None,
+            tools: Vec::new(),
+            push_to_talk: true,
+            keepalive_after: Duration::from_secs(60),
+            backoff: [500, 1000, 2000, 4000, 8000]
+                .map(Duration::from_millis)
+                .to_vec(),
+            connect_within: Duration::from_secs(15),
+            setup_within: Duration::from_secs(15),
+            stale_audio: Duration::from_millis(500),
+            usage_file: None,
+        }
+    }
+
+    pub(crate) fn setup(&self, handle: Option<String>) -> ClientMessage {
+        ClientMessage::Setup(Setup {
+            model: format!("models/{}", self.model),
+            system_instruction: self.system_instruction.clone().map(Content::text),
+            tools: self.tools.clone(),
+            realtime_input_config: self.push_to_talk.then_some(RealtimeInputConfig {
+                automatic_activity_detection: Some(ActivityDetection { disabled: true }),
+            }),
+            session_resumption: SessionResumption { handle },
+            ..Default::default()
+        })
+    }
+}
+
+/// What the conversation did. Text fields carry what was said, for the
+/// person's transcript; the log only records the kind.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// A connection is ready; `resumed` when it carried the conversation over.
+    Connected {
+        connection: u32,
+        resumed: bool,
+    },
+    /// 24 kHz 16-bit mono PCM to play.
+    Audio(Vec<u8>),
+    /// What Buddy said (Gemini's transcription of its own audio).
+    Said(String),
+    /// What the person said (Gemini's transcription of the microphone).
+    Heard(String),
+    TurnComplete,
+    /// The person spoke over Buddy: flush playback.
+    Interrupted,
+    /// A reply was cut off by a drop or a forced hand-over.
+    TurnLost,
+    ToolCall(Vec<FunctionCall>),
+    ToolCancelled(Vec<String>),
+    Usage {
+        total_tokens: u64,
+    },
+    /// Google will close the connection in about this long.
+    GoAway(Duration),
+    /// The next connection took over before the old one ended.
+    HandedOver {
+        connection: u32,
+    },
+    Reconnecting {
+        attempt: u32,
+        after: Duration,
+        why: String,
+    },
+    /// The server would not resume; a fresh conversation started.
+    ContextLost,
+    /// `OnDemand` closed the connection after a quiet spell.
+    Closed,
+    /// Microphone audio not sent because it was too old.
+    DroppedAudio(Duration),
+    /// Gave up; the next input tries again.
+    Lost(String),
+}
+
+#[derive(Debug)]
+enum Cmd {
+    Send(ClientMessage),
+    Audio(Instant, Vec<u8>),
+    Close,
+}
+
+/// A running conversation. Dropping it closes the connection.
+#[derive(Debug)]
+pub struct Session {
+    cmds: mpsc::UnboundedSender<Cmd>,
+    events: mpsc::UnboundedReceiver<Event>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Session {
+    /// Starts the manager. `Always` connects at once; `OnDemand` at the first input.
+    pub fn start(cfg: SessionConfig) -> Self {
+        let (cmds, cmd_rx) = mpsc::unbounded_channel();
+        let (ev_tx, events) = mpsc::unbounded_channel();
+        let task = tokio::spawn(Manager::new(cfg, ev_tx).run(cmd_rx));
+        Self {
+            cmds,
+            events,
+            task: Some(task),
+        }
+    }
+
+    pub fn text(&self, t: impl Into<String>) {
+        let _ = self.cmds.send(Cmd::Send(ClientMessage::text(t)));
+    }
+
+    /// 16 kHz 16-bit mono PCM from the microphone.
+    pub fn audio(&self, pcm: Vec<u8>) {
+        let _ = self.cmds.send(Cmd::Audio(Instant::now(), pcm));
+    }
+
+    pub fn activity_start(&self) {
+        let _ = self.cmds.send(Cmd::Send(ClientMessage::activity_start()));
+    }
+
+    pub fn activity_end(&self) {
+        let _ = self.cmds.send(Cmd::Send(ClientMessage::activity_end()));
+    }
+
+    pub fn tool_response(&self, responses: Vec<FunctionResponse>) {
+        let _ = self
+            .cmds
+            .send(Cmd::Send(ClientMessage::ToolResponse(ToolResponse {
+                function_responses: responses,
+            })));
+    }
+
+    pub async fn next_event(&mut self) -> Option<Event> {
+        self.events.recv().await
+    }
+
+    /// Closes the connection cleanly and waits for the manager to end.
+    pub async fn close(mut self) {
+        let _ = self.cmds.send(Cmd::Close);
+        if let Some(t) = self.task.take() {
+            let _ = t.await;
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.cmds.send(Cmd::Close);
+    }
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+struct Link {
+    id: u32,
+    sink: SplitSink<Socket, Message>,
+    reader: JoinHandle<()>,
+}
+
+#[derive(Debug)]
+enum LinkEvent {
+    Msg(Box<ServerMessage>),
+    Ended(String),
+}
+
+/// Why a connection could not be made.
+enum ConnectFail {
+    /// The server answered and refused (wrong key, model, or handle).
+    Refused(VoiceError),
+    /// Network trouble or no answer in time: worth retrying.
+    Network(VoiceError),
+}
+
+struct Manager {
+    cfg: SessionConfig,
+    events: mpsc::UnboundedSender<Event>,
+    link: Option<Link>,
+    links_tx: mpsc::UnboundedSender<(u32, LinkEvent)>,
+    links_rx: mpsc::UnboundedReceiver<(u32, LinkEvent)>,
+    /// The latest handle the server marked resumable.
+    handle: Option<String>,
+    opened: u32,
+    last_sent: Instant,
+    last_activity: Instant,
+    in_turn: bool,
+    go_away_by: Option<Instant>,
+}
+
+impl Manager {
+    fn new(cfg: SessionConfig, events: mpsc::UnboundedSender<Event>) -> Self {
+        let (links_tx, links_rx) = mpsc::unbounded_channel();
+        Self {
+            cfg,
+            events,
+            link: None,
+            links_tx,
+            links_rx,
+            handle: None,
+            opened: 0,
+            last_sent: Instant::now(),
+            last_activity: Instant::now(),
+            in_turn: false,
+            go_away_by: None,
+        }
+    }
+
+    fn emit(&self, e: Event) {
+        let _ = self.events.send(e);
+    }
+
+    async fn run(mut self, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
+        if self.cfg.mode == Mode::Always {
+            self.open_or_lost(false).await;
+        }
+        loop {
+            let wake = self.next_wake();
+            tokio::select! {
+                cmd = cmds.recv() => match cmd {
+                    None | Some(Cmd::Close) => break,
+                    Some(c) => self.command(c).await,
+                },
+                Some((id, ev)) = self.links_rx.recv() => {
+                    if self.link.as_ref().map(|l| l.id) == Some(id) {
+                        self.on_link(ev).await;
+                    }
+                }
+                () = sleep_until(wake) => self.tick().await,
+            }
+        }
+        self.drop_link().await;
+    }
+
+    /// The earliest moment a timer needs attention.
+    fn next_wake(&self) -> Option<Instant> {
+        let mut at: Option<Instant> = self.go_away_by;
+        let mut earliest = |t: Instant| at = Some(at.map_or(t, |a| a.min(t)));
+        if self.link.is_some() {
+            match self.cfg.mode {
+                Mode::Always => earliest(self.last_sent + self.cfg.keepalive_after),
+                Mode::OnDemand { keep_open } if !self.in_turn => {
+                    earliest(self.last_activity + keep_open);
+                }
+                Mode::OnDemand { .. } => {}
+            }
+        }
+        at
+    }
+
+    async fn command(&mut self, c: Cmd) {
+        let msg = match c {
+            Cmd::Audio(at, pcm) => {
+                if at.elapsed() > self.cfg.stale_audio {
+                    // 16 kHz, 2 bytes a sample.
+                    self.emit(Event::DroppedAudio(Duration::from_secs_f64(
+                        pcm.len() as f64 / 32_000.0,
+                    )));
+                    return;
+                }
+                ClientMessage::audio(&pcm)
+            }
+            Cmd::Send(m) => m,
+            Cmd::Close => return,
+        };
+        if self.link.is_none() && !self.open_or_lost(true).await {
+            return;
+        }
+        self.last_activity = Instant::now();
+        if matches!(&msg, ClientMessage::RealtimeInput(r) if r.text.is_some() || r.activity_end.is_some())
+        {
+            self.in_turn = true;
+        }
+        if let Err(why) = self.send(&msg).await {
+            self.recover(why).await;
+            // Text and markers are small and still current: send them now.
+            if self.link.is_some()
+                && !matches!(&msg, ClientMessage::RealtimeInput(r) if r.audio.is_some())
+            {
+                let _ = self.send(&msg).await;
+            }
+        }
+    }
+
+    async fn send(&mut self, m: &ClientMessage) -> Result<(), String> {
+        let Some(link) = self.link.as_mut() else {
+            return Err("not connected".into());
+        };
+        let text = serde_json::to_string(m).map_err(|e| e.to_string())?;
+        tracing::trace!(connection = link.id, kind = %m.kind(), "send");
+        link.sink
+            .send(Message::text(text))
+            .await
+            .map_err(|e| redact(&e.to_string(), &self.cfg.key))?;
+        self.last_sent = Instant::now();
+        Ok(())
+    }
+
+    async fn on_link(&mut self, ev: LinkEvent) {
+        let m = match ev {
+            LinkEvent::Ended(why) => {
+                self.recover(why).await;
+                return;
+            }
+            LinkEvent::Msg(m) => m,
+        };
+        if let Some(u) = m.session_resumption_update
+            && u.resumable
+            && let Some(h) = u.new_handle.filter(|h| !h.is_empty())
+        {
+            self.handle = Some(h);
+        }
+        if let Some(c) = m.server_content {
+            self.last_activity = Instant::now();
+            if let Some(t) = c.input_transcription.and_then(|t| t.text) {
+                self.emit(Event::Heard(t));
+            }
+            if let Some(turn) = c.model_turn {
+                self.in_turn = true;
+                for p in turn.parts {
+                    if let Some(pcm) = p.inline_data.and_then(|b| b.decode()) {
+                        self.emit(Event::Audio(pcm));
+                    }
+                }
+            }
+            if let Some(t) = c.output_transcription.and_then(|t| t.text) {
+                self.emit(Event::Said(t));
+            }
+            if c.interrupted {
+                self.in_turn = false;
+                self.emit(Event::Interrupted);
+            }
+            if c.turn_complete {
+                self.in_turn = false;
+                self.emit(Event::TurnComplete);
+            }
+        }
+        if let Some(t) = m.tool_call {
+            self.emit(Event::ToolCall(t.function_calls));
+        }
+        if let Some(t) = m.tool_call_cancellation {
+            self.emit(Event::ToolCancelled(t.ids));
+        }
+        if let Some(total) = m.usage_metadata.and_then(|u| u.total_token_count) {
+            self.emit(Event::Usage {
+                total_tokens: total,
+            });
+        }
+        if let Some(g) = m.go_away {
+            let left = g.time_left().unwrap_or(Duration::from_secs(10));
+            tracing::info!(
+                left_ms = left.as_millis(),
+                "server will close the connection"
+            );
+            self.emit(Event::GoAway(left));
+            // Leave a margin to open the next connection before the old one ends.
+            let margin = (self.cfg.connect_within / 3).min(left / 2);
+            self.go_away_by = Some(Instant::now() + left.saturating_sub(margin));
+        }
+        if self.go_away_by.is_some() && !self.in_turn {
+            self.hand_over().await;
+        }
+    }
+
+    async fn tick(&mut self) {
+        if self.go_away_by.is_some_and(|t| Instant::now() >= t) {
+            // Out of time: switch even mid-reply.
+            if self.in_turn {
+                self.in_turn = false;
+                self.emit(Event::TurnLost);
+            }
+            self.hand_over().await;
+            return;
+        }
+        if self.link.is_none() {
+            return;
+        }
+        match self.cfg.mode {
+            Mode::Always if self.last_sent.elapsed() >= self.cfg.keepalive_after => {
+                // 100 ms of silence: real input, unlike a WebSocket ping.
+                let silence = ClientMessage::audio(&[0u8; 3200]);
+                if let Err(why) = self.send(&silence).await {
+                    self.recover(why).await;
+                }
+            }
+            Mode::OnDemand { keep_open }
+                if !self.in_turn && self.last_activity.elapsed() >= keep_open =>
+            {
+                tracing::info!("quiet for {keep_open:?}: closing until the next input");
+                self.drop_link().await;
+                self.emit(Event::Closed);
+            }
+            _ => {}
+        }
+    }
+
+    /// Opens the next connection with the latest handle, then closes the old one.
+    async fn hand_over(&mut self) {
+        self.go_away_by = None;
+        match self.connect().await {
+            Ok(next) => {
+                let connection = next.id;
+                let old = self.link.replace(next);
+                if let Some(old) = old {
+                    close_link(old).await;
+                }
+                tracing::info!(connection, "handed over to the next connection");
+                self.emit(Event::HandedOver { connection });
+            }
+            Err(ConnectFail::Refused(e) | ConnectFail::Network(e)) => {
+                // Keep the old one; when it ends, the normal recovery runs.
+                tracing::warn!("hand-over failed ({e}); recovering when the connection ends");
+            }
+        }
+    }
+
+    /// The connection ended without being asked to: resume it.
+    async fn recover(&mut self, why: String) {
+        tracing::warn!("connection lost: {why}");
+        self.drop_link().await;
+        if self.in_turn {
+            self.in_turn = false;
+            self.emit(Event::TurnLost);
+        }
+        self.go_away_by = None;
+        if self.cfg.mode == Mode::Always || self.handle.is_some() {
+            self.reconnect(&why).await;
+        } else {
+            self.emit(Event::Closed);
+        }
+    }
+
+    /// Tries every back-off step; emits `Lost` if none works.
+    async fn reconnect(&mut self, why: &str) -> bool {
+        let mut last = why.to_owned();
+        for (i, after) in self.cfg.backoff.clone().into_iter().enumerate() {
+            self.emit(Event::Reconnecting {
+                attempt: i as u32 + 1,
+                after,
+                why: last.clone(),
+            });
+            tokio::time::sleep(after).await;
+            match self.connect_resuming().await {
+                Ok(()) => return true,
+                Err(e) => last = e.to_string(),
+            }
+        }
+        tracing::error!("gave up reconnecting: {last}");
+        self.emit(Event::Lost(last));
+        false
+    }
+
+    /// The first connection (or one after a quiet close). Retries network
+    /// trouble; a refusal on a fresh session is reported at once (key/model).
+    async fn open_or_lost(&mut self, resume: bool) -> bool {
+        if resume && self.handle.is_some() {
+            if self.connect_resuming().await.is_ok() {
+                return true;
+            }
+            return self.reconnect("could not resume").await;
+        }
+        match self.connect().await {
+            Ok(l) => {
+                let connection = l.id;
+                self.link = Some(l);
+                self.emit(Event::Connected {
+                    connection,
+                    resumed: false,
+                });
+                true
+            }
+            Err(ConnectFail::Refused(e)) => {
+                self.emit(Event::Lost(e.to_string()));
+                false
+            }
+            Err(ConnectFail::Network(e)) => self.reconnect(&e.to_string()).await,
+        }
+    }
+
+    /// Connects with the handle; if the server refuses it, starts fresh.
+    async fn connect_resuming(&mut self) -> Result<(), VoiceError> {
+        let had_handle = self.handle.is_some();
+        match self.connect().await {
+            Ok(l) => {
+                let connection = l.id;
+                self.link = Some(l);
+                self.emit(Event::Connected {
+                    connection,
+                    resumed: had_handle,
+                });
+                Ok(())
+            }
+            Err(ConnectFail::Refused(e)) if had_handle => {
+                tracing::warn!("the server would not resume ({e}); starting fresh");
+                self.handle = None;
+                match self.connect().await {
+                    Ok(l) => {
+                        let connection = l.id;
+                        self.link = Some(l);
+                        self.emit(Event::ContextLost);
+                        self.emit(Event::Connected {
+                            connection,
+                            resumed: false,
+                        });
+                        Ok(())
+                    }
+                    Err(ConnectFail::Refused(e) | ConnectFail::Network(e)) => Err(e),
+                }
+            }
+            Err(ConnectFail::Refused(e) | ConnectFail::Network(e)) => Err(e),
+        }
+    }
+
+    /// One connection: handshake, setup (with the handle), wait for setupComplete.
+    async fn connect(&mut self) -> Result<Link, ConnectFail> {
+        let key = self.cfg.key.clone();
+        let url = format!("{}?key={key}", self.cfg.endpoint);
+        let (mut ws, _) = tokio::time::timeout(
+            self.cfg.connect_within,
+            tokio_tungstenite::connect_async(url),
+        )
+        .await
+        .map_err(|_| {
+            ConnectFail::Network(VoiceError::Timeout(self.cfg.connect_within, "connecting"))
+        })?
+        .map_err(|e| ConnectFail::Network(VoiceError::Connect(redact(&e.to_string(), &key))))?;
+        self.opened += 1;
+        let id = self.opened;
+        if let Some(f) = &self.cfg.usage_file
+            && let Err(e) = usage::count_request(f, &self.cfg.model)
+        {
+            tracing::warn!("could not record today's request count: {e}");
+        }
+        let setup = serde_json::to_string(&self.cfg.setup(self.handle.clone()))
+            .map_err(|e| ConnectFail::Refused(VoiceError::Protocol(e.to_string())))?;
+        ws.send(Message::text(setup))
+            .await
+            .map_err(|e| ConnectFail::Network(VoiceError::Connect(redact(&e.to_string(), &key))))?;
+        let deadline = Instant::now() + self.cfg.setup_within;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let frame = tokio::time::timeout(left, ws.next()).await.map_err(|_| {
+                ConnectFail::Network(VoiceError::Timeout(self.cfg.setup_within, "setting up"))
+            })?;
+            match frame {
+                Some(Ok(Message::Text(t))) => {
+                    if parse(t.as_bytes(), &key)?.setup_complete.is_some() {
+                        break;
+                    }
+                }
+                Some(Ok(Message::Binary(b))) => {
+                    if parse(&b, &key)?.setup_complete.is_some() {
+                        break;
+                    }
+                }
+                Some(Ok(Message::Close(f))) => {
+                    let (code, reason) = f.map_or((0, String::new()), |f| {
+                        (f.code.into(), f.reason.to_string())
+                    });
+                    return Err(ConnectFail::Refused(VoiceError::Closed {
+                        code,
+                        reason: redact(&reason, &key),
+                    }));
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    return Err(ConnectFail::Network(VoiceError::Connect(redact(
+                        &e.to_string(),
+                        &key,
+                    ))));
+                }
+                None => {
+                    return Err(ConnectFail::Network(VoiceError::Closed {
+                        code: 0,
+                        reason: "ended during setup".into(),
+                    }));
+                }
+            }
+        }
+        tracing::info!(
+            connection = id,
+            resumed = self.handle.is_some(),
+            "connected"
+        );
+        let (sink, mut stream) = ws.split();
+        let tx = self.links_tx.clone();
+        let reader = tokio::spawn(async move {
+            let why = loop {
+                match stream.next().await {
+                    Some(Ok(Message::Text(t))) => match parse(t.as_bytes(), &key) {
+                        Ok(m) => {
+                            let _ = tx.send((id, LinkEvent::Msg(Box::new(m))));
+                        }
+                        Err(ConnectFail::Refused(e) | ConnectFail::Network(e)) => {
+                            tracing::warn!("ignored a message: {e}");
+                        }
+                    },
+                    Some(Ok(Message::Binary(b))) => match parse(&b, &key) {
+                        Ok(m) => {
+                            let _ = tx.send((id, LinkEvent::Msg(Box::new(m))));
+                        }
+                        Err(ConnectFail::Refused(e) | ConnectFail::Network(e)) => {
+                            tracing::warn!("ignored a message: {e}");
+                        }
+                    },
+                    Some(Ok(Message::Close(f))) => {
+                        break f.map_or("closed without a reason".into(), |f| {
+                            format!(
+                                "closed (code {}): {}",
+                                u16::from(f.code),
+                                redact(&f.reason, &key)
+                            )
+                        });
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => break redact(&e.to_string(), &key),
+                    None => break "the connection ended".into(),
+                }
+            };
+            let _ = tx.send((id, LinkEvent::Ended(why)));
+        });
+        Ok(Link { id, sink, reader })
+    }
+
+    async fn drop_link(&mut self) {
+        if let Some(l) = self.link.take() {
+            close_link(l).await;
+        }
+    }
+}
+
+async fn close_link(mut l: Link) {
+    l.reader.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(2), l.sink.close()).await;
+}
+
+fn parse(bytes: &[u8], key: &str) -> Result<ServerMessage, ConnectFail> {
+    serde_json::from_slice(bytes).map_err(|e| {
+        ConnectFail::Network(VoiceError::Protocol(format!(
+            "{e}: {}",
+            redact(
+                &String::from_utf8_lossy(&bytes[..bytes.len().min(120)]),
+                key
+            )
+        )))
+    })
+}
+
+async fn sleep_until(at: Option<Instant>) {
+    match at {
+        Some(t) => tokio::time::sleep_until(t.into()).await,
+        None => std::future::pending().await,
+    }
+}

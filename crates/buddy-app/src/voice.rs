@@ -1,4 +1,4 @@
-//! `buddy key ...` and `buddy voice probe`.
+//! `buddy key ...`, `buddy voice probe` and `buddy voice check`.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -83,27 +83,33 @@ pub fn key_delete(service: Service) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-pub fn probe(model: &str, usage_file: &Path) -> ExitCode {
+fn key_and_runtime() -> Option<(secret::Secret, tokio::runtime::Runtime)> {
     let key = match secret::load("gemini") {
         Ok(Some(k)) => k,
         Ok(None) => {
             eprintln!("buddy: no Gemini key is stored. Add one with: buddy key set gemini");
-            return ExitCode::FAILURE;
+            return None;
         }
         Err(e) => {
             eprintln!("buddy: {e}");
-            return ExitCode::FAILURE;
+            return None;
         }
     };
-    let rt = match tokio::runtime::Builder::new_current_thread()
+    match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
-        Ok(rt) => rt,
+        Ok(rt) => Some((key, rt)),
         Err(e) => {
             eprintln!("buddy: {e}");
-            return ExitCode::FAILURE;
+            None
         }
+    }
+}
+
+pub fn probe(model: &str, usage_file: &Path) -> ExitCode {
+    let Some((key, rt)) = key_and_runtime() else {
+        return ExitCode::FAILURE;
     };
     println!("Probing {model} (one connection, one short spoken reply)...");
     match rt.block_on(buddy_voice::probe(model, key.expose(), usage_file)) {
@@ -149,6 +155,127 @@ pub fn probe(model: &str, usage_file: &Path) -> ExitCode {
                     eprintln!("  hint: {hint}");
                 }
             }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// One conversation over two connections, through the session manager:
+/// what Buddy will use for every conversation.
+pub fn check(model: &str, usage_file: &Path) -> ExitCode {
+    use buddy_voice::{Event, Mode, Session, SessionConfig};
+    use std::time::{Duration, Instant};
+
+    let Some((key, rt)) = key_and_runtime() else {
+        return ExitCode::FAILURE;
+    };
+    let word = format!("word{}", buddy_win::elevate::random_hex(2));
+    println!(
+        "Checking {model}: tell it \"{word}\", let the connection close, reconnect, ask for it."
+    );
+    let result = rt.block_on(async {
+        let mut cfg = SessionConfig::new(
+            model,
+            key.expose(),
+            Mode::OnDemand {
+                keep_open: Duration::from_secs(3),
+            },
+        );
+        cfg.push_to_talk = false;
+        cfg.usage_file = Some(usage_file.to_owned());
+        let mut s = Session::start(cfg);
+        let tokens = std::cell::Cell::new(0u64);
+        // One turn: returns (what it said, ms to first sound).
+        let turn =
+            async |s: &mut Session, text: String| -> Result<(String, Option<u128>, bool), String> {
+                let t = Instant::now();
+                s.text(text);
+                let (mut said, mut first, mut resumed) = (String::new(), None, false);
+                loop {
+                    let e = tokio::time::timeout(Duration::from_secs(30), s.next_event())
+                        .await
+                        .map_err(|_| "no answer within 30 s".to_owned())?
+                        .ok_or("the session ended")?;
+                    match e {
+                        Event::Connected {
+                            connection,
+                            resumed: r,
+                        } => {
+                            resumed = r;
+                            println!(
+                                "  connection {connection} ready after {} ms{}",
+                                t.elapsed().as_millis(),
+                                if r { ", resumed" } else { "" }
+                            );
+                        }
+                        Event::Audio(_) if first.is_none() => first = Some(t.elapsed().as_millis()),
+                        Event::Said(w) => said.push_str(&w),
+                        Event::Usage { total_tokens } => tokens.set(tokens.get() + total_tokens),
+                        Event::TurnComplete => return Ok((said, first, resumed)),
+                        Event::ContextLost => {
+                            println!("  the server would not resume: a fresh conversation started")
+                        }
+                        Event::Lost(why) => return Err(why),
+                        Event::Reconnecting { attempt, why, .. } => {
+                            println!("  reconnecting (attempt {attempt}): {why}")
+                        }
+                        Event::TurnLost => return Err("the reply was cut off".into()),
+                        _ => {}
+                    }
+                }
+            };
+        let (said1, first1, _) = turn(
+            &mut s,
+            format!("Remember this word for later: {word}. Reply only: noted."),
+        )
+        .await?;
+        println!(
+            "  it said          {:?} (first sound {} ms)",
+            said1.trim(),
+            first1.map_or("-".into(), |m| m.to_string())
+        );
+        let t = Instant::now();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(15), s.next_event()).await {
+                Ok(Some(Event::Closed)) => break,
+                Ok(Some(Event::Usage { total_tokens })) => tokens.set(tokens.get() + total_tokens),
+                Ok(Some(_)) => {}
+                _ => return Err("the connection did not close after the quiet spell".to_owned()),
+            }
+        }
+        println!("  closed after {} ms of quiet", t.elapsed().as_millis());
+        let (said2, first2, resumed) = turn(
+            &mut s,
+            "What word did I ask you to remember? Reply with only that word.".into(),
+        )
+        .await?;
+        println!(
+            "  it said          {:?} (first sound {} ms)",
+            said2.trim(),
+            first2.map_or("-".into(), |m| m.to_string())
+        );
+        s.close().await;
+        Ok::<_, String>((said2, resumed, tokens.get()))
+    });
+    let today = buddy_voice::usage::requests_today(usage_file, model);
+    match result {
+        Ok((said, resumed, tokens)) => {
+            println!("  tokens           {tokens}");
+            println!("  connections today ({model}, UTC day): {today}");
+            let remembered = said.to_lowercase().contains(&word.to_lowercase());
+            if resumed && remembered {
+                println!("PASS: the conversation carried over to a new connection.");
+                ExitCode::SUCCESS
+            } else {
+                eprintln!(
+                    "FAIL: resumed {resumed}, remembered the word {remembered} (it said {said:?})"
+                );
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("buddy: {e}");
+            println!("  connections today ({model}, UTC day): {today}");
             ExitCode::FAILURE
         }
     }
