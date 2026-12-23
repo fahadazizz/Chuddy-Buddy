@@ -93,6 +93,26 @@ async fn an_elevated_window_is_reported_up_front() {
         ("click", eyes.click_at(&obs, center, None).await),
     ];
 
+    // With it in front, Buddy can't switch to another window: it must say
+    // that is Windows' rule for administrator windows, not just fail.
+    if let Some(other) = buddy_win::app_windows()
+        .into_iter()
+        .find(|w| w.elevated == Some(false) && w.handle.0 != hwnd)
+    {
+        let r = buddy_win::Automation::new()
+            .bring_to_front(other.handle)
+            .await;
+        eprintln!("switching to {:?}: {r:?}", other.title);
+        assert!(
+            matches!(
+                r,
+                Err(buddy_win::ActError::Refused(
+                    buddy_win::Refusal::AdminInFront { .. }
+                ))
+            ),
+            "switching away from an administrator window must say why: {r:?}"
+        );
+    }
     // SAFETY: asks the window to close; Windows may refuse (see above).
     let _ = unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -104,7 +124,7 @@ async fn an_elevated_window_is_reported_up_front() {
     for (what, r) in &refusals {
         eprintln!("  {what}: {:?}", r.outcome);
         assert!(
-            matches!(&r.outcome, buddy_see::hands::Outcome::Refused { reason } if reason.contains("administrator")),
+            matches!(&r.outcome, buddy_see::hands::Outcome::NeedsAdmin { window } if window == "Task Manager"),
             "{what} must be refused as an administrator window: {:?}",
             r.outcome
         );

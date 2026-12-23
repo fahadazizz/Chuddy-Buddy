@@ -2,6 +2,7 @@
 //! and the stop hotkey. M1: `buddy see`, what Buddy sees on screen.
 #![forbid(unsafe_code)]
 
+mod helper;
 mod logging;
 mod see;
 mod watch;
@@ -64,6 +65,30 @@ enum Command {
         #[arg(long)]
         no_ocr: bool,
     },
+    /// Buddy's copy for administrator windows: Buddy starts it, with the
+    /// person's approval, for one task. Not for people to run.
+    #[command(hide = true)]
+    Hands {
+        #[arg(long)]
+        pipe: String,
+        /// The Buddy that started it; only its pipe is served.
+        #[arg(long)]
+        parent: u32,
+        /// The administrator app (process id) the person approved.
+        #[arg(long)]
+        only: Option<u32>,
+    },
+    /// Tests: Buddy's side of that pipe, with the copy as a normal program;
+    /// requests on stdin, answers on stdout.
+    #[command(hide = true)]
+    HandsRelay,
+    /// Try working in the administrator window in front: asks you, then
+    /// Windows asks (UAC). With --close, closes it to show it can act there.
+    #[command(hide = true)]
+    AdminCheck {
+        #[arg(long)]
+        close: bool,
+    },
 }
 
 /// Distinct exit codes so scripts can tell failures apart.
@@ -107,11 +132,39 @@ fn main() -> ExitCode {
         },
         Command::See { out, delay, no_ocr } => {
             let delay = std::time::Duration::from_secs_f32(delay.clamp(0.0, 60.0));
-            match see::see(&out, delay, !no_ocr) {
+            // Private windows stay black in what is saved, so a broken
+            // settings file stops here rather than dropping the person's list.
+            let private = match Config::load(&config_path) {
+                Ok(c) => c.privacy.private,
+                Err(ConfigError::NotFound(_)) => Vec::new(),
+                Err(e) => return fail(exit::BAD_CONFIG, &e),
+            };
+            match see::see(&out, delay, !no_ocr, &private) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(exit::OTHER, &format!("{e:#}")),
             }
         }
+        Command::Hands { pipe, parent, only } => {
+            let config = match Config::load(&config_path) {
+                Ok(c) => c,
+                Err(ConfigError::NotFound(_)) => Config::default(),
+                Err(e) => return fail(exit::BAD_CONFIG, &e),
+            };
+            let log_dir = match cli
+                .log_dir
+                .map_or_else(|| known_folder("LOCALAPPDATA", &["Buddy", "logs"]), Ok)
+            {
+                Ok(p) => p,
+                Err(e) => return fail(exit::OTHER, &e),
+            };
+            let _logging = match logging::init(config.log.level, &log_dir) {
+                Ok(l) => l,
+                Err(e) => return fail(exit::OTHER, &format!("{e:#}")),
+            };
+            helper::run(&pipe, parent, only, &config.privacy.private)
+        }
+        Command::HandsRelay => helper::relay(),
+        Command::AdminCheck { close } => helper::admin_check(close),
         Command::Run { simulate_load } => {
             let log_dir = match cli
                 .log_dir

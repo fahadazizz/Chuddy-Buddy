@@ -25,7 +25,10 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
+pub use crate::gesture::{Gesture, Target, TouchGesture};
+use crate::gesture::{ReadBack, Run};
 use buddy_core::{Chord, Point};
+use buddy_win::pointer::Step;
 use buddy_win::{ActError, Check, Frame, Handle, InputError, Method, Refusal, Verb};
 use serde::Serialize;
 
@@ -34,7 +37,7 @@ use crate::{Element, Eyes, Observation, Options};
 /// A change the caller expects an action to cause. Text matches ignore case
 /// and are whole phrases: "Display is 5" is not found in "Display is 523",
 /// "Draft saved" is found in "Draft saved at 10:15".
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum Expect {
     /// The window in front has this in its title.
     Window(String),
@@ -74,22 +77,22 @@ pub fn has_phrase(hay: &str, needle: &str) -> bool {
 }
 
 /// What differs between the look before an action and the look after.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Changes {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub appeared: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disappeared: Vec<String>,
     /// Same control, new value or state: `edit "Total": "12" -> "15"`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_appeared: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_gone: Vec<String>,
 }
 
@@ -99,7 +102,7 @@ impl Changes {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum Outcome {
     Verified {
         how: String,
@@ -124,14 +127,27 @@ pub enum Outcome {
     Refused {
         reason: String,
     },
+    /// The window runs as administrator and Buddy does not, so Windows
+    /// keeps Buddy out of it. Nothing was done. Buddy can work in it only
+    /// as its administrator copy (remote.rs), which the person approves.
+    NeedsAdmin {
+        window: String,
+    },
+    /// The app stopped responding after the action and had not recovered
+    /// when Buddy stopped watching: the action may or may not have taken
+    /// effect. Buddy did not repeat it; look again once the app answers.
+    /// `changes`: what showed while it still answered.
+    StoppedResponding {
+        changes: Changes,
+    },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, serde::Deserialize)]
 pub struct Report {
     pub outcome: Outcome,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<Method>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<Check>,
     /// The action itself (re-check, pattern call, read-back).
     pub act_ms: f64,
@@ -155,6 +171,9 @@ const QUIET_MAX: Duration = Duration::from_millis(4000);
 const QUIET_DEFAULT: Duration = Duration::from_millis(1500);
 /// Longest wait for the screen to settle once it has started changing.
 const SETTLE_MAX: Duration = Duration::from_secs(6);
+/// The longest Buddy waits for an app that stopped responding after an
+/// action before reporting it so.
+const HUNG_MAX: Duration = Duration::from_secs(10);
 /// Effect delays remembered per app.
 const PACE_SAMPLES: usize = 20;
 
@@ -162,7 +181,7 @@ fn ms(d: Duration) -> f64 {
     (d.as_secs_f64() * 1000.0 * 10.0).round() / 10.0
 }
 
-fn label(e: &Element) -> String {
+pub(crate) fn label(e: &Element) -> String {
     format!("{} {:?}", e.role.as_str(), e.name)
 }
 
@@ -472,8 +491,12 @@ impl Eyes {
     ) -> Report {
         let (element, tree, app) = match preflight(before, Some(id)) {
             Ok((e, t, a)) => (e.expect("an id was given"), t, a),
-            Err(r) => return refused(r),
+            Err(r) => return *r,
         };
+        if let Some(r) = hung(before).await {
+            return r;
+        }
+        self.unpark_unless(before, true).await;
         if let Err(r) = wait_for_still_hands().await {
             return refused(r);
         }
@@ -537,8 +560,11 @@ impl Eyes {
     ) -> Report {
         let (element, _, app) = match preflight(before, target) {
             Ok(x) => x,
-            Err(r) => return refused(r),
+            Err(r) => return *r,
         };
+        if let Some(r) = hung(before).await {
+            return r;
+        }
         if element.is_some_and(|e| e.password) {
             return refused(Refusal::Password.to_string());
         }
@@ -588,81 +614,272 @@ impl Eyes {
         };
         let (element, _, app) = match preflight(before, target) {
             Ok(x) => x,
-            Err(r) => return refused(r),
+            Err(r) => return *r,
         };
+        if let Some(r) = hung(before).await {
+            return r;
+        }
         self.keys(before, element, &app, expect, Method::Keyboard, move |w| {
             buddy_win::input::press(w, chord)
         })
         .await
     }
 
-    /// Clicks the middle of control `id` with the real cursor, borrowed from
-    /// the person and put back (input.rs). For controls that offer no UI
-    /// Automation action: prefer `act`.
+    /// Clicks the middle of control `id` with the left button. For controls
+    /// that offer no UI Automation action: prefer `act`.
     pub async fn click(&self, before: &Observation, id: u32, expect: Option<Expect>) -> Report {
-        let what = format!("click {}", target(before, Some(id)));
-        let r = match preflight(before, Some(id)) {
-            Ok((e, _, _)) => {
-                let at = e.expect("an id was given").rect.center();
-                self.click_inner(before, at, expect).await
-            }
-            Err(r) => refused(r),
-        };
-        logged(before, &what, r)
+        self.pointer(before, Gesture::click(Target::Element(id)), expect)
+            .await
     }
 
     /// Clicks a spot of the window `before` shows, for what is drawn but
-    /// not a control (a canvas, a character grid, a game). The spot must be
-    /// inside that window and show it, not something on top.
+    /// not a control (a canvas, a character grid, a game).
     pub async fn click_at(
         &self,
         before: &Observation,
         at: Point,
         expect: Option<Expect>,
     ) -> Report {
-        let what = format!("click at ({}, {})", at.x, at.y);
-        logged(before, &what, self.click_inner(before, at, expect).await)
+        self.pointer(before, Gesture::click(Target::Point(at)), expect)
+            .await
     }
 
-    async fn click_inner(&self, before: &Observation, at: Point, expect: Option<Expect>) -> Report {
+    /// Does a pointer or touch gesture with the person's cursor, borrowed
+    /// for the gesture and put back (pointer.rs, touch.rs). Without an
+    /// expectation, the gesture is verified by the screen changing where it
+    /// happened (drawn content has no control to read back).
+    pub async fn pointer(
+        &self,
+        before: &Observation,
+        gesture: Gesture,
+        expect: Option<Expect>,
+    ) -> Report {
+        let what = gesture.describe(before);
+        logged(
+            before,
+            &what,
+            self.pointer_inner(before, gesture, expect).await,
+        )
+    }
+
+    async fn pointer_inner(
+        &self,
+        before: &Observation,
+        gesture: Gesture,
+        expect: Option<Expect>,
+    ) -> Report {
         let app = match preflight(before, None) {
             Ok((_, _, a)) => a,
+            Err(r) => return *r,
+        };
+        if let Some(r) = hung(before).await {
+            return r;
+        }
+        let plan = match gesture.plan(before) {
+            Ok(p) => p,
             Err(r) => return refused(r),
         };
-        if !before.window.as_ref().is_some_and(|w| w.rect.contains(at)) {
-            return refused(format!("({}, {}) is outside the window", at.x, at.y));
+        if let Run::Mouse { also, .. } = &plan.run
+            && also
+                .iter()
+                .any(|h| self.is_private(&buddy_win::window_info(*h)))
+        {
+            return refused(
+                "the other window is private (a password manager or one you listed): Buddy \
+                 does not act in it"
+                    .into(),
+            );
         }
         let open = expect.is_none();
-        let mut r = self
-            .keys(before, None, &app, expect, Method::Pointer, move |w| {
-                buddy_win::input::click(w, at)
-            })
-            .await;
-        // Drawn content has no control to read back: a person looks at the
-        // spot. So does Buddy, in the frames it captured before and after.
+        let marks = plan.marks.clone();
+        let plan_back = plan.read_back.clone();
+        let mut r = match plan.run {
+            Run::Mouse { steps, also, keep } => {
+                let parked = self.parked.clone();
+                self.keys(before, None, &app, expect, Method::Pointer, move |w| {
+                    mouse(&parked, w, &also, &steps, keep)
+                })
+                .await
+            }
+            Run::Touch { frames } => {
+                self.release_pointer().await;
+                self.keys(before, None, &app, expect, Method::Touch, move |w| {
+                    buddy_win::touch::gesture(w, &[], &frames)
+                })
+                .await
+            }
+        };
+        // Without an expectation, read the gesture's own effect back: the
+        // control pressed on changed state, the content moved under the
+        // wheel, or the screen changed where Buddy acted (drawn content has
+        // no control to read back, so Buddy looks, as a person does).
         if open
             && matches!(
                 r.outcome,
                 Outcome::Happened { .. } | Outcome::NoEffect { .. }
             )
-            && r.after
-                .as_ref()
-                .is_some_and(|a| spot_changed(&before.frame, &a.frame, at))
         {
-            let changes = match std::mem::replace(
-                &mut r.outcome,
-                Outcome::NoEffect {
-                    detail: String::new(),
-                },
-            ) {
-                Outcome::Happened { changes } => changes,
-                _ => Changes::default(),
-            };
-            let how = "the spot Buddy clicked changed on screen".to_owned();
-            r.check = Some(Check::Confirmed(how.clone()));
-            r.outcome = Outcome::Verified { how, changes };
+            let how = r.after.as_ref().and_then(|a| {
+                read_back(&plan_back, before, a).or_else(|| {
+                    marks
+                        .iter()
+                        .any(|&(at, half)| region_changed(&before.frame, &a.frame, at, half))
+                        .then(|| "the screen changed where Buddy acted".to_owned())
+                })
+            });
+            if let Some(how) = how {
+                let changes = match std::mem::replace(
+                    &mut r.outcome,
+                    Outcome::NoEffect {
+                        detail: String::new(),
+                    },
+                ) {
+                    Outcome::Happened { changes } => changes,
+                    _ => Changes::default(),
+                };
+                r.check = Some(Check::Confirmed(how.clone()));
+                r.outcome = Outcome::Verified { how, changes };
+            }
         }
         r
+    }
+
+    /// Keeps a parked pointer only for what may use it: a pointer gesture or
+    /// a UI Automation action in the same window (a menu item a hover
+    /// opened). Typing, keys and touch, or another window, put it back.
+    async fn unpark_unless(&self, before: &Observation, may_use: bool) {
+        let window = before.window.as_ref().map(|w| w.handle);
+        let keep = self
+            .parked
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|l| Some(l.window()) == window && may_use);
+        if !keep {
+            self.release_pointer().await;
+        }
+    }
+
+    /// Turns the wheel at `at`, one notch at a time, looking after each,
+    /// until a control or text with `phrase` is in view (Verified), the
+    /// content stops moving (the end: NoEffect), or `max` notches.
+    /// `down`: toward the end of the content.
+    pub async fn wheel_until(
+        &self,
+        before: &Observation,
+        at: Target,
+        down: bool,
+        phrase: &str,
+        max: u32,
+    ) -> Report {
+        if mentions(before, phrase) {
+            return Report {
+                outcome: Outcome::Verified {
+                    how: format!("\"{phrase}\" is already in view"),
+                    changes: Changes::default(),
+                },
+                method: None,
+                check: None,
+                act_ms: 0.0,
+                settle_ms: 0.0,
+                after: None,
+            };
+        }
+        // Control numbers change from look to look: the wheel stays at one
+        // screen point, over the content being scrolled.
+        let point = match at.resolve(before) {
+            Ok((p, _)) => p,
+            Err(r) => return refused(r),
+        };
+        let mut last: Option<Observation> = None;
+        let (mut act_ms, mut settle_ms) = (0.0, 0.0);
+        for n in 1..=max.max(1) {
+            let now = last.as_ref().unwrap_or(before);
+            let gesture = Gesture::Wheel {
+                at: Target::Point(point),
+                down: if down { 1 } else { -1 },
+                right: 0,
+                keys: buddy_core::Modifiers::NONE,
+            };
+            let mut r = self
+                .pointer(now, gesture, Some(Expect::Appears(phrase.to_owned())))
+                .await;
+            act_ms += r.act_ms;
+            settle_ms += r.settle_ms;
+            r.act_ms = act_ms;
+            r.settle_ms = settle_ms;
+            match &r.outcome {
+                Outcome::Verified { changes, .. } => {
+                    r.outcome = Outcome::Verified {
+                        how: format!("\"{phrase}\" came into view after {n} notches"),
+                        changes: changes.clone(),
+                    };
+                    return r;
+                }
+                Outcome::Interrupted { .. } | Outcome::Refused { .. } => return r,
+                _ => {}
+            }
+            let Some(after) = r.after.take() else {
+                return r;
+            };
+            // Nothing moved: the content is at its end.
+            if signature(&after) == signature(now) {
+                r.outcome = Outcome::NoEffect {
+                    detail: format!(
+                        "the content stopped moving after {n} notches; \"{phrase}\" is not there"
+                    ),
+                };
+                r.after = Some(after);
+                return r;
+            }
+            last = Some(after);
+        }
+        Report {
+            outcome: Outcome::NoEffect {
+                detail: format!("\"{phrase}\" did not come into view in {max} notches"),
+            },
+            method: Some(Method::Pointer),
+            check: None,
+            act_ms,
+            settle_ms,
+            after: last,
+        }
+    }
+
+    /// Puts the person's cursor back if a hover left it parked (see
+    /// `mouse`). Call when a task is done; Buddy also does it before typing,
+    /// before a touch gesture and before working in another window.
+    pub async fn release_pointer(&self) {
+        let parked = self.parked.lock().unwrap().take();
+        if let Some(lease) = parked {
+            let _ = tokio::task::spawn_blocking(move || lease.end()).await;
+        }
+    }
+
+    /// The report for input that stopped part-way: what is on screen now.
+    async fn interrupted(
+        &self,
+        before: &Observation,
+        e: InputError,
+        method: Method,
+        act_ms: f64,
+    ) -> Report {
+        let after = self.look(no_ocr()).await.ok();
+        let changes = after
+            .as_ref()
+            .map(|a| changes(before, a))
+            .unwrap_or_default();
+        Report {
+            outcome: Outcome::Interrupted {
+                reason: e.to_string(),
+                changes,
+            },
+            method: Some(method),
+            check: None,
+            act_ms,
+            settle_ms: 0.0,
+            after,
+        }
     }
 
     /// The input path shared by typing, key presses and clicks.
@@ -679,6 +896,7 @@ impl Eyes {
         let Some(window) = before.window.as_ref().map(|w| w.handle) else {
             return refused("no window is in front to type into".into());
         };
+        self.unpark_unless(before, method == Method::Pointer).await;
         if let Err(r) = wait_for_still_hands().await {
             return refused(r);
         }
@@ -701,25 +919,8 @@ impl Eyes {
         let act_ms = ms(started.elapsed());
         match sent {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                // Part of the input may have gone in: say what is on screen now.
-                let after = self.look(no_ocr()).await.ok();
-                let changes = after
-                    .as_ref()
-                    .map(|a| changes(before, a))
-                    .unwrap_or_default();
-                return Report {
-                    outcome: Outcome::Interrupted {
-                        reason: e.to_string(),
-                        changes,
-                    },
-                    method: Some(method),
-                    check: None,
-                    act_ms,
-                    settle_ms: 0.0,
-                    after,
-                };
-            }
+            // Part of the input may have gone in: say what is on screen now.
+            Ok(Err(e)) => return self.interrupted(before, e, method, act_ms).await,
             Err(_) => return refused("the keyboard input failed unexpectedly".into()),
         }
         self.watch(
@@ -756,10 +957,25 @@ impl Eyes {
         let mut last_sig = before_sig;
         let mut stable_since = Instant::now();
         let mut after: Option<Observation> = None;
+        // A look at a busy or hung app has no controls: it says nothing about
+        // the action, so it is no change and no settling. Buddy waits for the
+        // app, then gives it a fresh quiet wait once it answers again.
+        let mut hung_look: Option<Observation> = None;
+        let mut quiet_from = Instant::now();
         loop {
             let Ok(now) = self.look(no_ocr()).await else {
                 break;
             };
+            if now.not_responding {
+                hung_look = Some(now);
+                quiet_from = Instant::now();
+                if watch.elapsed() >= HUNG_MAX {
+                    break;
+                }
+                tokio::time::sleep(SETTLE_POLL).await;
+                continue;
+            }
+            hung_look = None;
             let sig = signature(&now);
             if sig != last_sig {
                 last_sig = sig;
@@ -774,7 +990,7 @@ impl Eyes {
             let settled = first_change.is_some() && stable_since.elapsed() >= STABLE_FOR;
             if hit
                 || settled
-                || (first_change.is_none() && elapsed >= quiet)
+                || (first_change.is_none() && quiet_from.elapsed() >= quiet)
                 || elapsed >= SETTLE_MAX
             {
                 break;
@@ -792,7 +1008,11 @@ impl Eyes {
             ),
             None => (Changes::default(), false),
         };
-        let outcome = if buddy_win::presence::active_since(since) {
+        // Still hung decides first: whoever else used the PC, the action's
+        // effect can't be known until the app answers.
+        let outcome = if hung_look.is_some() && !expect_met {
+            Outcome::StoppedResponding { changes }
+        } else if buddy_win::presence::active_since(since) {
             Outcome::Interrupted {
                 reason: "you used the mouse or keyboard while Buddy acted, so what changed may be \
                          yours; Buddy is not counting it as done"
@@ -808,7 +1028,8 @@ impl Eyes {
             check: Some(check),
             act_ms,
             settle_ms,
-            after,
+            // Still hung: the last look shows that (with its picture).
+            after: hung_look.or(after),
         }
     }
 }
@@ -821,8 +1042,118 @@ const SPOT_PIXELS: usize = 64;
 /// How much a channel must differ to count (out of 255): above capture noise.
 const SPOT_DELTA: u8 = 40;
 
+/// What a gesture's own effect reads back as, if it shows: the control
+/// pressed on changed state, or the content moved the way the wheel turned.
+fn read_back(how: &ReadBack, before: &Observation, after: &Observation) -> Option<String> {
+    match how {
+        ReadBack::None => None,
+        ReadBack::Control(e) => {
+            // The same control, found by its label when that is unique.
+            let key = label(e);
+            let was = by_label(before).get(&key).copied().flatten().map(state)?;
+            let now = by_label(after).get(&key).copied().flatten().map(state)?;
+            (was != now).then(|| format!("{key} changed: {} -> {}", or_none(&was), or_none(&now)))
+        }
+        ReadBack::Scroll { down, right } => scrolled(before, after, *down, *right),
+    }
+}
+
+/// Whether the content moved as the wheel turned: controls in both looks
+/// moved together, the opposite way to the wheel (wheel down, content up),
+/// by one shared distance. Only controls that kept their size count:
+/// scrolled content keeps its size, while a scroll bar's page buttons grow
+/// and shrink and an item cut by the edge of the view changes height.
+/// A change elsewhere cannot look like that.
+pub(crate) fn scrolled(
+    before: &Observation,
+    after: &Observation,
+    down: i32,
+    right: i32,
+) -> Option<String> {
+    let (b, a) = (by_label(before), by_label(after));
+    let mut moves: Vec<(i32, i32)> = Vec::new();
+    for (k, e) in &b {
+        if let (Some(e), Some(Some(n))) = (e, a.get(k)) {
+            if (e.rect.w, e.rect.h) != (n.rect.w, n.rect.h) {
+                continue;
+            }
+            let d = (n.rect.x - e.rect.x, n.rect.y - e.rect.y);
+            if d.0.abs() >= 2 || d.1.abs() >= 2 {
+                moves.push(d);
+            }
+        }
+    }
+    let want = |d: (i32, i32)| {
+        (down == 0 || d.1.signum() == -down.signum())
+            && (right == 0 || d.0.signum() == -right.signum())
+    };
+    let agree: Vec<&(i32, i32)> = moves.iter().filter(|&&d| want(d)).collect();
+    // Most moved controls share one distance (within 2 px).
+    let (best, count) = agree
+        .iter()
+        .map(|&&d| {
+            let n = agree
+                .iter()
+                .filter(|&&&o| (o.0 - d.0).abs() <= 2 && (o.1 - d.1).abs() <= 2)
+                .count();
+            (d, n)
+        })
+        .max_by_key(|&(_, n)| n)?;
+    if count < 2 || count * 5 < moves.len() * 4 {
+        return None;
+    }
+    let way = match (best.0.signum(), best.1.signum()) {
+        (_, -1) => format!("up {} px", -best.1),
+        (_, 1) => format!("down {} px", best.1),
+        (-1, _) => format!("left {} px", -best.0),
+        _ => format!("right {} px", best.0),
+    };
+    Some(format!(
+        "the content moved {way} under the wheel ({count} controls)"
+    ))
+}
+
+/// The lease a hover left open, if any.
+pub(crate) type Parked = std::sync::Arc<std::sync::Mutex<Option<buddy_win::pointer::Lease>>>;
+
+/// Runs mouse `steps` in `window`, continuing a parked lease there (so a
+/// menu a hover opened stays open: the pointer does not go back between),
+/// or a new one. `keep` parks the lease afterwards instead of ending it:
+/// the pointer stays where it rests until the next gesture, the end of the
+/// task, or the person taking the mouse (then it is theirs, and stays).
+fn mouse(
+    parked: &Parked,
+    window: Handle,
+    also: &[Handle],
+    steps: &[Step],
+    keep: bool,
+) -> Result<(), InputError> {
+    let old = parked.lock().unwrap().take();
+    let mut lease = match old {
+        Some(l) if l.window() == window && !l.person_moved() => l,
+        other => {
+            if let Some(l) = other {
+                let _ = l.end();
+            }
+            buddy_win::pointer::Lease::begin(window, also)?
+        }
+    };
+    lease.allow(also);
+    let ran = lease.run(steps);
+    if keep && ran.is_ok() {
+        *parked.lock().unwrap() = Some(lease);
+        return Ok(());
+    }
+    ran.and(lease.end())
+}
+
 /// Whether the screen changed visibly around `at` between two frames.
 pub fn spot_changed(before: &Frame, after: &Frame, at: Point) -> bool {
+    region_changed(before, after, at, SPOT)
+}
+
+/// Whether the screen changed visibly in the box `half` pixels around `at`.
+pub fn region_changed(before: &Frame, after: &Frame, at: Point, half: i32) -> bool {
     if before.origin != after.origin || before.width != after.width || before.height != after.height
     {
         return false;
@@ -830,8 +1161,8 @@ pub fn spot_changed(before: &Frame, after: &Frame, at: Point) -> bool {
     let (x0, y0) = (at.x - before.origin.x, at.y - before.origin.y);
     let (w, h) = (before.width as i32, before.height as i32);
     let mut changed = 0;
-    for y in (y0 - SPOT).max(0)..(y0 + SPOT).min(h) {
-        for x in (x0 - SPOT).max(0)..(x0 + SPOT).min(w) {
+    for y in (y0 - half).max(0)..(y0 + half).min(h) {
+        for x in (x0 - half).max(0)..(x0 + half).min(w) {
             let i = ((y * w + x) * 4) as usize;
             let differs =
                 (0..3).any(|c| before.bgra[i + c].abs_diff(after.bgra[i + c]) > SPOT_DELTA);
@@ -907,6 +1238,8 @@ fn logged(before: &Observation, what: &str, r: Report) -> Report {
         Outcome::Unexpected { wanted, .. } => ("unexpected", wanted.as_str()),
         Outcome::Interrupted { reason, .. } => ("interrupted", reason.as_str()),
         Outcome::Refused { reason } => ("refused", reason.as_str()),
+        Outcome::NeedsAdmin { window } => ("needs administrator", window.as_str()),
+        Outcome::StoppedResponding { .. } => ("stopped responding", ""),
     };
     tracing::info!(
         target: "buddy::hands",
@@ -947,31 +1280,61 @@ fn reason(e: ActError) -> String {
     }
 }
 
+/// What an action may go on with: the element, the snapshot, the app.
+type Cleared<'a> = (Option<&'a Element>, Option<u64>, String);
+
+/// How long a window may take to answer before Buddy calls it hung. A
+/// healthy app answers in well under a millisecond.
+const ANSWER_WITHIN: Duration = Duration::from_millis(500);
+
+/// Refuses an action on a window that is not answering: input sent now
+/// would wait in its queue and land whenever it wakes, out of Buddy's sight.
+async fn hung(before: &Observation) -> Option<Report> {
+    let w = before.window.as_ref()?;
+    let (handle, title) = (w.handle, w.title.clone());
+    let answers = tokio::task::spawn_blocking(move || buddy_win::responds(handle, ANSWER_WITHIN))
+        .await
+        .unwrap_or(true);
+    (!answers).then(|| {
+        refused(format!(
+            "{title:?} is not responding; Buddy did nothing, because input sent now would \
+             reach it whenever it wakes. Look again once it answers"
+        ))
+    })
+}
+
+/// Whether Buddy itself runs as administrator (its copy for such windows).
+static SELF_ELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 /// Checks that hold for every action: the element exists in the look and the
 /// window is not an administrator's. Returns the element, the snapshot and
 /// the app's process name.
-fn preflight(
-    before: &Observation,
-    id: Option<u32>,
-) -> Result<(Option<&Element>, Option<u64>, String), String> {
-    // First: an administrator's window shows Buddy no controls, so any
-    // other reason would hide the real one.
+fn preflight(before: &Observation, id: Option<u32>) -> Result<Cleared<'_>, Box<Report>> {
+    if before.private {
+        return Err(Box::new(refused(
+            "the window is private (a password manager or one you listed): Buddy does not act \
+             in it"
+                .into(),
+        )));
+    }
+    // Next: an administrator's window shows Buddy no controls, so any
+    // other reason would hide the real one. Buddy's administrator copy
+    // may act in it.
     if let Some(w) = &before.window
         && w.elevated == Some(true)
+        && !*SELF_ELEVATED.get_or_init(buddy_win::elevate::is_elevated)
     {
-        return Err(format!(
-            "{:?} runs as administrator; Windows doesn't let Buddy act in it",
-            w.title
-        ));
+        return Err(Box::new(Report {
+            outcome: Outcome::NeedsAdmin {
+                window: w.title.clone(),
+            },
+            ..refused(String::new())
+        }));
     }
     let element = match id {
-        Some(id) => Some(
-            before
-                .elements
-                .iter()
-                .find(|e| e.id == id)
-                .ok_or_else(|| format!("there is no control [{id}] in that look"))?,
-        ),
+        Some(id) => Some(before.elements.iter().find(|e| e.id == id).ok_or_else(|| {
+            Box::new(refused(format!("there is no control [{id}] in that look")))
+        })?),
         None => None,
     };
     let app = before
@@ -983,13 +1346,13 @@ fn preflight(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{OcrScope, TextItem, Timings};
     use buddy_core::{Point, Rect, Role};
     use buddy_win::{Actions, Frame, Handle, Monitor, WindowInfo};
 
-    fn el(id: u32, role: Role, name: &str, value: Option<&str>) -> Element {
+    pub(crate) fn el(id: u32, role: Role, name: &str, value: Option<&str>) -> Element {
         Element {
             id,
             role,
@@ -1005,11 +1368,17 @@ mod tests {
             expanded: None,
             details: Vec::new(),
             text_node: None,
+            named_by_layout: false,
             node: id as usize,
         }
     }
 
-    fn obs(window: isize, title: &str, elements: Vec<Element>, texts: &[&str]) -> Observation {
+    pub(crate) fn obs(
+        window: isize,
+        title: &str,
+        elements: Vec<Element>,
+        texts: &[&str],
+    ) -> Observation {
         Observation {
             monitor: Monitor {
                 handle: Handle(1),
@@ -1052,7 +1421,10 @@ mod tests {
             ocr_scope: OcrScope::ActiveWindow,
             timings: Timings::default(),
             warnings: Vec::new(),
+            not_responding: false,
+            private: false,
             tree: Some(1),
+            remote: None,
         }
     }
 
@@ -1317,5 +1689,75 @@ mod tests {
         assert_eq!(signature(&a), signature(&b));
         let c = obs(1, "A", vec![el(1, Role::Button, "Save", Some("1"))], &["x"]);
         assert_ne!(signature(&a), signature(&c));
+    }
+
+    fn at(mut e: Element, y: i32) -> Element {
+        e.rect = Rect::new(100, y, 200, 30);
+        e
+    }
+
+    #[test]
+    fn scrolling_reads_back_only_as_one_shared_move_against_the_wheel() {
+        let item = |n: &str, y| at(el(0, Role::ListItem, n, None), y);
+        let before = obs(
+            1,
+            "W",
+            vec![item("A", 100), item("B", 200), item("C", 300)],
+            &[],
+        );
+        let down = obs(
+            1,
+            "W",
+            vec![item("B", 140), item("C", 240), item("D", 340)],
+            &[],
+        );
+        assert_eq!(
+            scrolled(&before, &down, 1, 0).as_deref(),
+            Some("the content moved up 60 px under the wheel (2 controls)")
+        );
+        // The content moved the other way: not what this wheel turn does.
+        assert_eq!(scrolled(&before, &down, -1, 0), None);
+        // Controls moving different distances, or one alone: not a scroll.
+        let messy = obs(
+            1,
+            "W",
+            vec![item("A", 70), item("B", 120), item("C", 300)],
+            &[],
+        );
+        assert_eq!(scrolled(&before, &messy, 1, 0), None);
+        let one = obs(
+            1,
+            "W",
+            vec![item("A", 40), item("B", 200), item("C", 300)],
+            &[],
+        );
+        assert_eq!(scrolled(&before, &one, 1, 0), None);
+        // A scroll bar's page button that grows against the content's move
+        // does not count against it.
+        let mut page = el(0, Role::Button, "Vertical Large Increase", None);
+        page.rect = Rect::new(500, 300, 16, 200);
+        let mut grown = page.clone();
+        grown.rect = Rect::new(500, 200, 16, 300);
+        let with_bar = obs(1, "W", vec![item("A", 100), item("B", 200), page], &[]);
+        let up = obs(1, "W", vec![item("A", 160), item("B", 260), grown], &[]);
+        assert_eq!(
+            scrolled(&with_bar, &up, -1, 0).as_deref(),
+            Some("the content moved down 60 px under the wheel (2 controls)")
+        );
+    }
+
+    #[test]
+    fn a_click_reads_back_as_the_same_control_changing_state() {
+        let mut off = el(1, Role::ListItem, "Display", None);
+        off.selected = Some(false);
+        let mut on = off.clone();
+        on.selected = Some(true);
+        let before = obs(1, "W", vec![off.clone()], &[]);
+        let after = obs(1, "W", vec![on], &[]);
+        assert!(read_back(&ReadBack::Control(off.clone()), &before, &after).is_some());
+        assert!(read_back(&ReadBack::Control(off.clone()), &before, &before).is_none());
+        // Two controls with that label: which one changed is unknown.
+        let twice = obs(1, "W", vec![off.clone(), off.clone()], &[]);
+        assert!(read_back(&ReadBack::Control(off), &twice, &after).is_none());
     }
 }

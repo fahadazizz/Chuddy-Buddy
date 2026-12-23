@@ -45,6 +45,9 @@ struct Expect {
     /// Text the model must be told, wherever it comes from (a grid cell, a
     /// field's value): checked in describe(), the model's actual input.
     told: &'static [&'static str],
+    /// Exactly the fields named from the label beside them (the app gave
+    /// them none); None: not judged, only shown.
+    by_layout: Option<&'static [&'static str]>,
 }
 
 #[derive(Default)]
@@ -214,6 +217,20 @@ async fn look_at(
     for p in &problems_seen {
         eprintln!("    RULE BROKEN {p}");
     }
+    let by_layout: Vec<&str> = obs
+        .elements
+        .iter()
+        .filter(|e| e.named_by_layout)
+        .map(|e| e.name.as_str())
+        .collect();
+    eprintln!("  fields named from the label beside them: {by_layout:?}");
+    if let Some(want) = expect.by_layout
+        && by_layout != want
+    {
+        problems_seen.push(format!(
+            "fields named from labels {by_layout:?}, expected {want:?}"
+        ));
+    }
     let mut problems: Vec<String> = r
         .missing
         .iter()
@@ -251,6 +268,7 @@ const NO_EXPECTATIONS: Expect = Expect {
     exact_text: &[],
     ocr_text: &[],
     told: &[],
+    by_layout: None,
 };
 
 const CHARMAP: Expect = Expect {
@@ -258,6 +276,7 @@ const CHARMAP: Expect = Expect {
     exact_text: &["Font :", "Characters to copy :"],
     ocr_text: &[],
     told: &[],
+    by_layout: Some(&[]),
 };
 
 const CALCULATOR: Expect = Expect {
@@ -284,6 +303,7 @@ const CALCULATOR: Expect = Expect {
     exact_text: &["Display is 0"],
     ocr_text: &[],
     told: &[],
+    by_layout: Some(&[]),
 };
 
 const EXPLORER_FILES: [&str; 3] = ["alpha report 2024.txt", "beta-budget.csv", "gamma notes.md"];
@@ -294,6 +314,7 @@ const PAGE: &str = r##"<!doctype html><meta charset=utf-8><title>Buddy real page
 <p>Total due: $1,284.50 by 10:42 AM</p>
 <p><label><input type=checkbox> Remember me</label></p>
 <p><input aria-label="Search orders" placeholder="Search orders"></p>
+<p>Reference no. <input size=12> <input size=8> units</p>
 <p><button>Save draft</button> <button>Send</button> <a href="#r">Open report</a></p>
 <canvas id=c width=460 height=70></canvas>
 <script>const x=document.getElementById('c').getContext('2d');x.font='28px Segoe UI';x.fillText('Canvas total 77.25 EUR',10,45)</script>
@@ -303,6 +324,7 @@ const BRAVE_PAGE: Expect = Expect {
     controls: &[
         "Remember me",
         "Search orders",
+        "Reference no.",
         "Save draft",
         "Send",
         "Open report",
@@ -310,6 +332,7 @@ const BRAVE_PAGE: Expect = Expect {
     exact_text: &["Order 2024-0917", "Total due: $1,284.50 by 10:42 AM"],
     ocr_text: &["Canvas total 77.25 EUR"],
     told: &[],
+    by_layout: Some(&["Reference no."]),
 };
 
 /// The same known form built with two .NET UI frameworks (tests/*.ps1);
@@ -324,11 +347,18 @@ const WINFORMS_FORM: Expect = Expect {
         "Save draft",
         "Send",
     ],
+    by_layout: Some(&[]),
     ..WPF_FORM
 };
 
 const WPF_FORM: Expect = Expect {
-    controls: &["Express shipping", "Save draft", "Send"],
+    controls: &[
+        "Customer name:",
+        "PIN:",
+        "Express shipping",
+        "Save draft",
+        "Send",
+    ],
     exact_text: &["Invoice total: 1,284.50", "Customer name:", "PIN:"],
     ocr_text: &[],
     told: &[
@@ -339,6 +369,7 @@ const WPF_FORM: Expect = Expect {
         "Stapler",
         "15.00",
     ],
+    by_layout: Some(&["Customer name:", "PIN:"]),
 };
 
 /// Opens a known .NET form from `script` and checks it; the password box must

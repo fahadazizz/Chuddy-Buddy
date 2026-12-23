@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::Context;
 use buddy_see::{Eyes, Options, marks};
 
-pub fn see(out: &Path, delay: Duration, ocr: bool) -> anyhow::Result<()> {
+pub fn see(out: &Path, delay: Duration, ocr: bool, private: &[String]) -> anyhow::Result<()> {
     anyhow::ensure!(
         buddy_win::per_monitor_v2(),
         "Buddy is not Per-Monitor-V2 DPI aware; boxes would not line up"
@@ -26,7 +26,7 @@ pub fn see(out: &Path, delay: Duration, ocr: bool) -> anyhow::Result<()> {
         .build()?;
     let observation = runtime.block_on(async {
         tokio::time::sleep(delay).await;
-        let eyes = Eyes::new();
+        let eyes = Eyes::with_privacy(private);
         eyes.look(Options {
             ocr,
             ..Options::default()

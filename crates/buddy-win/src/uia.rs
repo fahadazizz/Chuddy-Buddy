@@ -18,7 +18,7 @@ use crate::display::Handle;
 use crate::worker::{Worker, WorkerError};
 
 /// Actions a control supports through UI Automation patterns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, serde::Deserialize)]
 pub struct Actions {
     pub invoke: bool,
     pub toggle: bool,
@@ -84,6 +84,11 @@ pub enum UiaError {
     NotResponding,
     #[error("the window closed while it was being read")]
     Gone,
+    /// UI Automation said the window is gone while Windows still has it
+    /// (seen rarely, right after a hung app wakes): its controls can't be
+    /// read at the moment, and nothing closed.
+    #[error("the app's controls can't be read right now (the window is still open)")]
+    Unavailable,
     #[error("UI Automation can't read this window: {0}")]
     Os(windows::core::Error),
 }
@@ -381,6 +386,11 @@ pub(crate) fn node(e: &IUIAutomationElement, parent: Option<u32>, depth: u16) ->
     }
 }
 
+fn window_exists(window: Handle) -> bool {
+    // SAFETY: plain query; Windows validates the handle.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(window.hwnd())) }.as_bool()
+}
+
 fn snapshot(uia: &mut Uia, window: Handle, limit: usize) -> Result<UiTree, UiaError> {
     let started = Instant::now();
     // SAFETY: Windows validates the handle; the cache request is ours.
@@ -534,11 +544,28 @@ impl Automation {
 
     /// All controls in `window`'s control view, at most `NODE_LIMIT`.
     pub async fn snapshot(&self, window: Handle) -> Result<UiTree, UiaError> {
-        self.worker
-            .run(Duration::from_secs(4), move |uia| {
+        let read = || {
+            self.worker.run(Duration::from_secs(4), move |uia| {
                 snapshot(uia, window, Self::NODE_LIMIT)
             })
-            .await?
+        };
+        match read().await? {
+            // "Gone" must mean closed. When the window is still there, UI
+            // Automation's answer is wrong for the moment: reading changes
+            // nothing in the app, so read once more, then say what is true.
+            Err(UiaError::Gone) if window_exists(window) => {
+                tracing::warn!(
+                    ?window,
+                    "UI Automation said gone, but the window is open; reading again"
+                );
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                match read().await? {
+                    Err(UiaError::Gone) if window_exists(window) => Err(UiaError::Unavailable),
+                    other => other,
+                }
+            }
+            other => other,
+        }
     }
 }
 

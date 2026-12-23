@@ -19,6 +19,12 @@ stop = "Ctrl+Alt+Backspace"
 [log]
 # error, warn, info, debug or trace. The BUDDY_LOG environment variable overrides it.
 level = "info"
+
+[privacy]
+# Windows Buddy never looks at or acts in, on top of the password managers it
+# knows: a program's file name ("MyBank.exe") or words in a window's title
+# ("Online Banking"). They are blacked out in every picture Buddy takes.
+private = []
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -26,6 +32,14 @@ level = "info"
 pub struct Config {
     pub hotkeys: Hotkeys,
     pub log: Log,
+    pub privacy: Privacy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Privacy {
+    /// Program file names or window-title words; see DEFAULT_TOML.
+    pub private: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

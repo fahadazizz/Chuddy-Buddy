@@ -45,6 +45,20 @@ pub struct Frame {
     pub captured_at: Instant,
 }
 
+/// No picture: what a look that crossed from another process carries (the
+/// pixels stay where the look was taken).
+impl Default for Frame {
+    fn default() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            bgra: Vec::new(),
+            origin: Point::default(),
+            captured_at: Instant::now(),
+        }
+    }
+}
+
 impl std::fmt::Debug for Frame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Frame")
@@ -68,6 +82,27 @@ impl Frame {
 
     /// The part of the frame inside `area` (virtual-desktop pixels), keeping
     /// its screen position. None when they don't overlap.
+    /// Paints `area` (virtual-desktop pixels) black: what Buddy must not see.
+    pub fn blank(&mut self, area: Rect) {
+        let Some(r) = self.screen_rect().intersect(area) else {
+            return;
+        };
+        let (x0, y0) = (
+            (r.x - self.origin.x) as usize,
+            (r.y - self.origin.y) as usize,
+        );
+        let stride = self.width as usize * 4;
+        for y in y0..y0 + r.h as usize {
+            let start = y * stride + x0 * 4;
+            for px in self.bgra[start..start + r.w as usize * 4]
+                .as_chunks_mut::<4>()
+                .0
+            {
+                *px = [0, 0, 0, 255];
+            }
+        }
+    }
+
     pub fn crop(&self, area: Rect) -> Option<Frame> {
         let r = self.screen_rect().intersect(area)?;
         let (x0, y0) = (
@@ -443,5 +478,27 @@ mod tests {
         assert_eq!(c.pixel_at(Point { x: -9, y: 6 }).unwrap()[0], 11);
         assert_eq!(c.pixel_at(Point { x: -8, y: 7 }).unwrap()[0], 22);
         assert!(f.crop(Rect::new(100, 100, 5, 5)).is_none());
+    }
+
+    #[test]
+    fn blanking_paints_only_the_given_area_black() {
+        let mut f = Frame {
+            width: 4,
+            height: 3,
+            bgra: vec![200; 4 * 3 * 4],
+            origin: Point { x: 10, y: 20 },
+            captured_at: Instant::now(),
+        };
+        // Partly off the frame: clipped.
+        f.blank(Rect::new(12, 21, 10, 10));
+        for y in 0..3 {
+            for x in 0..4 {
+                let px = &f.bgra[(y * 4 + x) * 4..][..4];
+                let black = x >= 2 && y >= 1;
+                assert_eq!(px == [0, 0, 0, 255], black, "({x}, {y})");
+            }
+        }
+        f.blank(Rect::new(0, 0, 5, 5)); // nowhere on it
+        assert_eq!(f.bgra.iter().filter(|b| **b == 200).count(), 8 * 4);
     }
 }

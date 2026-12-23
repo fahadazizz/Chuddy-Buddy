@@ -200,6 +200,7 @@ mod tests {
             expanded: None,
             details: Vec::new(),
             text_node: None,
+            named_by_layout: false,
             node: 0,
         }
     }

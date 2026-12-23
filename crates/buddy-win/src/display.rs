@@ -17,14 +17,14 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-    InternalGetWindowText, IsIconic, IsWindowVisible,
+    EnumWindows, GW_OWNER, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowRect,
+    GetWindowThreadProcessId, InternalGetWindowText, IsIconic, IsWindowVisible,
 };
 use windows::core::BOOL;
 
 /// A raw window or monitor handle. Plain data so it can cross threads; it is
 /// only turned back into a handle inside this crate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct Handle(pub isize);
 
@@ -37,7 +37,7 @@ impl Handle {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct Monitor {
     pub handle: Handle,
     /// e.g. `\\.\DISPLAY1`
@@ -113,7 +113,7 @@ pub fn monitors() -> Vec<Monitor> {
 }
 
 /// What Buddy needs to know about a top-level window.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct WindowInfo {
     pub handle: Handle,
     pub title: String,
@@ -138,6 +138,72 @@ pub fn foreground_window() -> Option<WindowInfo> {
     // SAFETY: no preconditions.
     let hwnd = unsafe { GetForegroundWindow() };
     (!hwnd.is_invalid()).then(|| window_info(Handle(hwnd.0 as isize)))
+}
+
+/// The app windows a person could switch to, front to back: visible, not
+/// hidden by the shell, not owned by another window, with a title.
+pub fn app_windows() -> Vec<WindowInfo> {
+    top_windows()
+        .into_iter()
+        .filter(|(w, owned)| !owned && !w.title.is_empty())
+        .map(|(w, _)| w)
+        .collect()
+}
+
+/// Every top-level window on screen, front to back, dialogs and pop-ups
+/// included: visible and not hidden by the shell.
+pub fn visible_windows() -> Vec<WindowInfo> {
+    top_windows().into_iter().map(|(w, _)| w).collect()
+}
+
+/// Visible, uncloaked top-level windows front to back, with whether each is
+/// owned by another window.
+fn top_windows() -> Vec<(WindowInfo, bool)> {
+    unsafe extern "system" fn each(h: HWND, data: LPARAM) -> BOOL {
+        // SAFETY: `data` is the Vec below, alive for the whole enumeration.
+        let list = unsafe { &mut *(data.0 as *mut Vec<(Handle, bool)>) };
+        // SAFETY: plain queries on a window Windows just handed us.
+        let owned = unsafe { GetWindow(h, GW_OWNER) }.is_ok_and(|o| !o.is_invalid());
+        // SAFETY: as above.
+        if unsafe { IsWindowVisible(h) }.as_bool() {
+            list.push((Handle(h.0 as isize), owned));
+        }
+        true.into()
+    }
+    let mut handles: Vec<(Handle, bool)> = Vec::new();
+    // SAFETY: the callback only touches `handles`, which outlives the call.
+    let _ = unsafe {
+        EnumWindows(
+            Some(each),
+            LPARAM(&mut handles as *mut Vec<(Handle, bool)> as isize),
+        )
+    };
+    handles
+        .into_iter()
+        .map(|(h, owned)| (window_info(h), owned))
+        .filter(|(w, _)| !w.cloaked)
+        .collect()
+}
+
+/// Whether the window's thread answers a message that does nothing within
+/// `within`. A hung app does not; input sent to it waits in its queue and
+/// lands whenever it wakes. Blocks up to `within`.
+pub fn responds(window: Handle, within: std::time::Duration) -> bool {
+    use windows::Win32::Foundation::WPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL};
+    // SAFETY: WM_NULL does nothing; the call gives up after the timeout.
+    unsafe {
+        SendMessageTimeoutW(
+            window.hwnd(),
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            within.as_millis().min(u32::MAX as u128) as u32,
+            None,
+        )
+    }
+    .0 != 0
 }
 
 pub fn window_info(handle: Handle) -> WindowInfo {

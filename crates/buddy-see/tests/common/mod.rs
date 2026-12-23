@@ -86,3 +86,96 @@ pub fn close(w: &Top) {
     // SAFETY: asks the window to close, as its close button would.
     let _ = unsafe { PostMessageW(Some(HWND(w.hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
 }
+
+/// A small always-on-top window of the test's own, like another program's
+/// floating window over the app (a player, a notification). Removed on drop.
+pub struct Cover {
+    pub hwnd: isize,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Cover {
+    pub fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        use windows::Win32::Foundation::LRESULT;
+        use windows::Win32::Graphics::Gdi::{GetStockObject, HBRUSH, WHITE_BRUSH};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, PostQuitMessage,
+            RegisterClassW, TranslateMessage, WM_DESTROY, WNDCLASSW, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        };
+        use windows::core::w;
+
+        unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if m == WM_DESTROY {
+                // SAFETY: ends this thread's message loop.
+                unsafe { PostQuitMessage(0) };
+                return LRESULT(0);
+            }
+            // SAFETY: default handling for everything else.
+            unsafe { DefWindowProcW(h, m, wp, lp) }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: a window class and window owned by this thread, with
+            // its own message loop until the window is destroyed.
+            unsafe {
+                let inst = GetModuleHandleW(None).unwrap();
+                let class = w!("BuddyTestCover");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(proc),
+                    hInstance: inst.into(),
+                    lpszClassName: class,
+                    hbrBackground: HBRUSH(GetStockObject(WHITE_BRUSH).0),
+                    ..Default::default()
+                };
+                RegisterClassW(&wc);
+                let h = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    class,
+                    w!("Test cover"),
+                    WS_POPUP | WS_VISIBLE,
+                    x,
+                    y,
+                    w,
+                    h,
+                    None,
+                    None,
+                    Some(inst.into()),
+                    None,
+                )
+                .unwrap();
+                tx.send(h.0 as isize).unwrap();
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        });
+        let hwnd = rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        Self {
+            hwnd,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Cover {
+    fn drop(&mut self) {
+        // SAFETY: asks our own window to close; its thread then ends.
+        let _ = unsafe {
+            PostMessageW(
+                Some(HWND(self.hwnd as *mut _)),
+                WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}

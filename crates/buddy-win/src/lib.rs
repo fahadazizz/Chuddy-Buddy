@@ -5,16 +5,22 @@ pub mod act;
 pub mod capture;
 mod com;
 pub mod display;
+pub mod elevate;
 pub mod hotkey;
 pub mod input;
 pub mod ocr;
+pub mod pointer;
 pub mod presence;
+pub mod touch;
 pub mod uia;
 pub mod worker;
 
 pub use act::{ActError, Check, Done, Method, Refusal, Verb};
 pub use capture::{CaptureError, Capturer, Frame};
-pub use display::{Handle, Monitor, WindowInfo, foreground_window, monitors, window_info};
+pub use display::{
+    Handle, Monitor, WindowInfo, app_windows, foreground_window, monitors, responds,
+    visible_windows, window_info,
+};
 pub use hotkey::{HotkeyError, HotkeyThread, StopPress};
 pub use input::InputError;
 pub use ocr::{Filter, OcrError, OcrLine, OcrWord, Prep, Reader};

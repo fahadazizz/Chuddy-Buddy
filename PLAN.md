@@ -1,23 +1,22 @@
 # Buddy — a Windows desktop assistant in Rust (build plan v1, 2026-12-23)
 
 ## 1. Goal and non-goals
-- **Goal:** a voice-first assistant for Windows 11 that understands multi-step requests, operates apps through their real controls, shows its own pointer, never fights the user for the mouse, and confirms every action actually worked.
+- **Goal:** a voice-first assistant for Windows 11 that understands multi-step requests, operates apps through their real controls, shares the one real pointer without ever fighting the user for it, and confirms every action actually worked.
 - **Non-goals for v1:** macOS/Linux, a settings UI (config is a TOML file plus hotkeys), browser-extension automation, unattended operation while the PC is locked.
 - **Lesson from Opensky:** most of its failures (issues #610, #648, #608, #580, #611) come from four things: pixel-only targeting, mixing DIP and physical coordinates, fixed timeouts that slow PCs miss, and helper processes. Rust alone fixes none of them. The design below does.
 
 ## 2. Verified facts this plan depends on (re-check at scaffold time)
-- **Gemini Live** (`wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`):
-  - Audio in: 16-bit PCM, 16 kHz, mono, sent in 20–40 ms chunks. Audio out: 24 kHz.
-  - Video: JPEG/PNG frames, at most 1 fps.
-  - Session limits without compression: audio-only 15 min, audio+video 2 min. `contextWindowCompression.slidingWindow` removes the cap.
-  - Connection lifetime: about 60 min on `gemini-live-1` and `gemini-4-live`. `goAway` arrives first. Resume with `sessionResumption` handles.
-  - Clients that stay silent for 120 s are closed with code 1008. Send keep-alive silence or end the session cleanly.
-  - Function calling: NON_BLOCKING by default. Scheduling options are INTERRUPT, WHEN_IDLE, SILENT. The client must send `toolResponse`.
-  - Thinking: `thinkingLevel` MINIMAL/LOW/MEDIUM/HIGH. LOW and above force NON_BLOCKING tools with no scheduling.
-  - Voice activity detection (VAD): automatic, with sensitivity, `prefixPaddingMs` and `silenceDurationMs` (500–800 ms recommended). It can be disabled in favour of client `activityStart`/`activityEnd`.
-  - Interruption: barge-in sends `interrupted`, and the client must flush its playback buffer.
-  - Transcription: `inputAudioTranscription` and `outputAudioTranscription`.
-- **Gemini free tier** (rate-limits page): `gemini-live-1` allows 5 RPM, 65k TPM, 20 requests per day and 5 concurrent sessions. `gemini-4-live` allows 65k TPM, with RPM and RPD not set. Audio costs about 25 tokens/s. → Send screen frames on demand, not as a 1 fps stream.
+- **Gemini Live** (re-checked 2026-12-23 on Google's docs, now at aistudio.google.com/docs/live-api; the API is labelled preview):
+  - Endpoint `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`. Google advises ephemeral tokens for apps shipped to strangers; Buddy runs on its owner's PC with the owner's key, which is the server-to-server case (the key stays in Credential Manager). How the raw key is passed is not stated: try the `x-goog-api-key` header, then `?key=`, and record which works.
+  - Models: `gemini-live-1` (GA, recommended, 128K context); `gemini-4-live` (GA, WebSocket only, kept for existing integrations). Older ones (`gemini-3.8-live`, `gemini-3.1-flash-live-preview`, `gemini-2.5-flash-native-audio-preview-12-2025`, shut down 2027-03-31) are legacy.
+  - Audio in: 16-bit little-endian PCM, 16 kHz mono, `audio/pcm;rate=16000`. Audio out: 16-bit PCM, 24 kHz. Video: JPEG/PNG, at most 1 fps.
+  - Session length without compression: audio-only 15 min, audio+video 2 min. `contextWindowCompression.slidingWindow` (with `triggerTokens`, `targetTokens`) removes the cap.
+  - Connection lifetime about 60 min; `goAway` (with `timeLeft`) about 57 min in. Resume with the latest `sessionResumptionUpdate.newHandle`: on `gemini-live-1` it is kept up to 24 h while active and dropped after 1 h with no client. `transparent` resumption is rejected on `gemini-live-1`.
+  - Idle: 120 s with no client input closes the socket with code 1008. WebSocket ping does not count, nor does `audioStreamEnd`.
+  - Voice activity: automatic by default (`startOfSpeechSensitivity`, `endOfSpeechSensitivity`, `prefixPaddingMs`, `silenceDurationMs`), or disabled for client `activityStart`/`activityEnd`. `activityHandling` START_OF_ACTIVITY_INTERRUPTS (default) or NO_INTERRUPTION. Barge-in sends `serverContent.interrupted`: the client must flush its playback.
+  - Tools: `toolCall.functionCalls` (id, name, args) answered by `toolResponse.functionResponses` (id, name, response, `scheduling` INTERRUPT / WHEN_IDLE / SILENT). NON_BLOCKING is the default; BLOCKING and scheduling only with thinking at MINIMAL (the default). `toolCallCancellation.ids` on interruption. Mid-session `contextUpdate` can change the system instruction and tools.
+  - `gemini-live-1`: proactive audio always on (setting it off is an error); no affective dialog; AUDIO responses only. `inputAudioTranscription` / `outputAudioTranscription` give both sides as text.
+- **Gemini free tier** (rate-limits page, 2026-12-23): `gemini-live-1` 5 RPM, 65k TPM, **20 requests per day**, 5 concurrent sessions; `gemini-4-live` 65k TPM, RPM and RPD not set. Every connection and every resume is a request. → Count them; send screen frames on demand, never as a stream.
 - **Ollama Cloud is NOT free.** The $0 plan is pay-per-token with 3 concurrent requests. Pro is $20/mo with $60 of credits.
   - API: `https://ollama.com/api/chat` (native) or `https://ollama.com/v1` (OpenAI-compatible), with `Authorization: Bearer <key>`.
   - Models tagged vision+tools include `kimi-k3`, `glm-5.4`, `gemma4`, `mistral-large-4` and `deepseek-v4.1-flash`.
@@ -103,16 +102,18 @@
   - API keys go in Windows Credential Manager, never in the TOML.
 
 ## 8. Audio and key mapping (no UI)
-- `cpal` WASAPI capture → `rubato` resample to 16 kHz mono → local Silero VAD (`ort`) as noise gate and barge-in detector → 20 ms chunks to Live. Echo is handled by muting uplink during TTS, or by the WASAPI communications endpoint's AEC.
+- **Audio (revised for M3):** WASAPI shared mode through the `windows` crate with `AUTOCONVERTPCM`: Windows itself delivers 16 kHz mono 16-bit from the mic and takes 24 kHz mono 16-bit for the speaker, in 20 ms frames on dedicated threads. No `cpal`, `rubato` or ONNX runtime: fewer dependencies, nothing to download.
+  - Echo: this PC has only a built-in mic and speakers, so Buddy's voice reaches its own mic. Use the communications stream category and, where the mic offers it (`IAcousticEchoCancellationControl`, Windows 11), point echo cancellation at the speaker; measure what is left. Until echo is measured as handled (or headphones are used), the mic is open only while the talk key is held.
+  - Local "stop": Windows' offline `SpeechRecognizer` with a small grammar ("stop", "buddy stop", "cancel"; en-US installed, checked 2026-12-23) listens locally, so stop works without the network.
 - **Modes:**
-  - push-to-talk (hold key, via LL keyboard hook);
+  - push-to-talk (hold key, via LL keyboard hook; the default);
   - toggle;
-  - conversation (Live's server VAD);
+  - conversation (Live's server VAD; only once echo is handled);
   - optional wake word later (candidate: `rustpotter`, to evaluate).
 - **`buddy.toml`:** hotkeys (`talk`, `stop`, `pause`, `repeat_last`), voice, model IDs per role, budgets, denylist, consent levels, pointer speed. It hot-reloads.
 
 ## 9. Rust stack (pin versions at scaffold; all checked for maintenance first)
-`tokio`, `tokio-tungstenite` (Live WS), `reqwest`+`serde` (Gemini REST / Ollama), `windows` (Win32/WinRT bindings), `uiautomation`, `windows-capture`, `cpal`, `rubato`, `ort` (Silero), `image`/`fast_image_resize`+JPEG encoder, `tracing`+`tracing-appender` (structured logs, frames redacted), `thiserror`/`anyhow`, `toml`+`notify`, `keyring`.
+`tokio`, `tokio-tungstenite` with Windows' own TLS (Live WS), `reqwest`+`serde` (Gemini REST / Ollama), `windows` (Win32/WinRT bindings, WASAPI audio, speech recognition, Credential Manager), `image`/`fast_image_resize`+JPEG encoder, `tracing`+`tracing-appender` (structured logs, frames redacted), `thiserror`/`anyhow`, `toml`+`notify`, `keyring`.
 
 Workspace crates:
 - `buddy-core`: supervisor, task engine, types;
@@ -146,14 +147,102 @@ Workspace crates:
     - soak: 300 Calculator actions, 300 verified; from action 50 to 300 memory +0.6 MB, handles +2, GDI 0.
     - latency: action 6-15 ms median (Settings 103 ms: it switches pages before the selection reads back); settle 47 ms median with an expectation, ~330 ms without one (waits for 250 ms of stable screen).
     - not covered yet: an app hanging during an action (the timeout path is in code, not exercised on a real app in M2).
-- **M3. Voice.** Live session with compression and resumption, push-to-talk, barge-in, transcripts.
-  - *Accept:* a 30-minute session survives `goAway`.
-  - *Accept:* "stop" interrupts within 300 ms.
+- **M3. Voice.** A spoken conversation that does not drop, does not talk over the person, and stops at once when told: the channel M4's brain will speak through.
+  - *Build order:*
+    1. key and probe: `buddy key set gemini` (typed without echo, stored in Credential Manager), `buddy voice probe` (connect, setup, report model, latency and today's request count);
+    2. Live transport (`buddy-voice` crate): every client and server message typed; unknown fields ignored; logged without audio or key;
+    3. session manager: compression always on; keep the latest resumption handle; on `goAway`, open the next connection with it and switch over before the old one ends; on a drop, resume with back-off (0.5, 1, 2, 4, 8 s); keep-alive silence when nothing was sent for 60 s; count requests per day;
+    4. audio: WASAPI capture (16 kHz) and playback (24 kHz) on their own threads; playback queue that can be flushed instantly; echo measured;
+    5. talking: push-to-talk (talk key held: `activityStart`, mic streamed, `activityEnd` on release; the key is swallowed so apps don't see it); conversation mode with server VAD once echo is handled;
+    6. barge-in: the person starts talking (talk key, or `interrupted`) → playback flushed, the rest of that model turn dropped;
+    7. stop: the stop hotkey, the spoken stop word (offline recognizer), or a `stop` tool call each cancel the supervisor's token: playback flushed, the turn cancelled, and every running action stopped (closes the M2 "stop reaches every action" item);
+    8. transcripts: both sides, per session, as JSON lines under `%LOCALAPPDATA%\Buddy\transcripts` (local only, can be turned off);
+    9. tool plumbing: `toolCall` → handler → `toolResponse` with scheduling; `toolCallCancellation` honoured. M3 ships `stop` and a harmless `get_time`; real tools come in M4.
+  - *Rules:* the mic is sent only while the talk key is held (or in conversation mode); no screen content leaves the PC in M3; the key is never logged or written to TOML; model, voice and language live in `buddy.toml`; thinking at MINIMAL (fastest, keeps tool scheduling); when Gemini can't be reached Buddy says so with Windows' offline voice instead of going silent.
+  - *Accept* (automated: speech made with Windows' offline voice is fed in as mic audio, so runs repeat without a person):
+    - memory across the real hand-over: a code word said at the start is recalled after more than 60 min, across the `goAway` at about 57 min; audio lost at the hand-over measured;
+    - drops: the socket cut mid-turn 10 times, resumed every time with the context kept;
+    - idle: 15 min without speech, no 1008 close;
+    - barge-in: talk key pressed while Buddy speaks → silent within 100 ms, 20 of 20;
+    - stop: the spoken stop word → everything cancelled within 300 ms of the word's end, 20 of 20; 0 false stops over 10 min of ordinary speech and Buddy's own voice;
+    - latency: end of the person's speech to Buddy's first sound, median and p95 reported;
+    - transcripts: both sides recorded for every turn of these runs;
+    - by hand: a 10-minute real conversation on this laptop's mic and speakers.
 - **M4. Brain.** `do_task` loop with set-of-marks planning, expectations and re-planning.
   - *Accept:* a 25-task benchmark (open, find, fill, navigate, multi-app) runs with success rate, wrong-click rate, steps and latency logged.
   - *Accept:* wrong clicks below 1%.
 - **M5. Buddy behaviour.** Clarifying questions, progress narration, consent read-backs, memory of preferences, cost and budget meters.
 - **M6. Hardening.** Slow-PC profile (4 GB, old i5), antivirus-friendly signed single binary, mixed-DPI and elevated-window tests, crash-safe key release.
+
+## 10a. Before M3: finish the body (decided 2026-12-23)
+Built and tested before any voice work, in this order. "Stop reaches every running action" is the one item moved into M3, because it only matters once Buddy listens.
+1. **Every pointer action a person uses**, under the M2 lease rules (still hands for 300 ms first; abort the moment the person moves; every held button released on any exit, like keys; the cursor put back), each with its own verification:
+   - buttons: left, right, middle, back (X1), forward (X2);
+   - single, double and triple click (Windows' double-click time and distance respected);
+   - modifier clicks: Ctrl, Shift, Alt and combinations (multi-select, open in a new tab);
+   - press and hold for a set time (long press);
+   - hover: move and stay (tooltips, hover cards), and hover along a path (cascading menus that close if the pointer cuts across);
+   - drag and drop: element or point to element or point, inside a window and between windows, any button, with modifiers (Ctrl copies, Shift moves), moving in steps past Windows' drag threshold, with a dwell at the start and on the target (spring-loaded folders, tab strips);
+   - drag to select: a rubber-band rectangle, text by dragging, slider and scrollbar thumbs, resizing and moving windows by their frame;
+   - wheel: vertical and horizontal, by notches or until a target is visible, at the element to scroll, with Ctrl (zoom) or Shift;
+   - touch-style gestures through Windows' synthetic pointer input: tap, long press, swipe, pinch and rotate (no touch screen needed);
+   - points inside an element or window in 0–1000 coordinates (§4), checked to be inside it and not covered.
+   - *Accept:* each action on real apps (Explorer, Brave, Paint or another drawing app, Settings navigation, Calculator, the desktop) with truth read independently: 0 false "verified", 0 buttons left held, the cursor put back every time, and aborts within one step when the person moves.
+   - **Status (2026-12-23): built and measured** (`buddy-win` pointer.rs, touch.rs; `buddy-see` gesture.rs, `Eyes::pointer`, `Eyes::wheel_until`; test `tests/pointer.rs`). Truth read apart from Buddy's verdict each time:
+     - Brave, a page whose own script records every event: 49 actions, 37 verified, 7 honestly reported as happened-but-unconfirmed (no expectation given, nothing changed where the pointer acted), 5 right refusals, 0 false verified. This covers:
+       - every button, 1–3 clicks, and modifier clicks;
+       - hold;
+       - a cascading hover menu, then a click on its deepest item (the pointer stays parked between gestures);
+       - HTML drag-drop, move and copy;
+       - text drag-select, double- and triple-click;
+       - slider track and thumb;
+       - wheel down/up, sideways and tilt, and Ctrl zoom;
+       - mouse and finger drawing;
+       - touch: tap, long press, swipe, pinch both ways, rotate 90°;
+       - moving a window by its title bar and resizing it by its edge;
+       - back/forward buttons in history;
+       - refusals: a press, and a drag that would drop, where another program's always-on-top window covers the spot (the drop is cancelled with Escape, not made), and a point outside the window;
+       - the person taking over mid-hold and mid-drag: stopped, everything let go, the drag cancelled.
+     - Explorer, with the disk and Explorer's own selection as truth: 16/16. Drag-move and Ctrl+drag-copy; right-click → Rename in the menu; click, Ctrl+click and Shift+click selection; wheel; wheel until a file is in view (and stopping at the end when it is not there); double-click into a folder; back/forward buttons; a selection rectangle.
+     - Calculator: 43–44 of 45 pointer clicks correct (the rest disturbed by real mouse use, excluded). Settings navigation and wheel: 6/6.
+     - Lease rules checked from outside after every gesture: 0 buttons or keys left held, the cursor always back unless the person had moved it.
+   - Rules learned by measuring:
+     - Popups (context menus, drop-downs) are top-level windows *owned* by the app window, so a press may land on the window or anything it owns, nothing else.
+     - Synthetic touch is not mistaken for the person's input.
+     - Pointer verification without an expectation reads back the gesture's own effect: the pressed control changed state, or controls kept their size and moved together against the wheel. Failing that, the screen changed where Buddy acted.
+     - The look now offers named, focusable surfaces (canvas, drawing area) as places to point.
+   - Open:
+     - No drawing app is installed (no Paint), so drawing was measured on a Brave canvas.
+     - The desktop was not used, to keep the person's icons as they are.
+     - An unnamed, unfocusable surface is reachable only by window coordinates.
+     - Wheel-until takes about 0.7 s per notch (it settles after each one): correct, not yet fast.
+     - A scroll that replaces the whole view (no control in both looks) cannot be read back by movement.
+2. **Administrator windows.** Buddy must work in them, not only refuse. **Decided: ask each time.** Buddy runs as a normal program; when a task needs an administrator window, Buddy says so and asks the person to approve a UAC prompt that restarts Buddy elevated for that task, then returns to normal. UAC's Yes/No itself stays the person's: no program can or should press it. The elevated Buddy also closes what its tests open (Task Manager).
+   - **Status (2026-12-23): built and tested; the elevated run with you is left** (`buddy-win` elevate.rs; `buddy-see` remote.rs; `buddy hands`, `buddy hands-relay`, `buddy admin-check`; test `crates/buddy-app/tests/remote.rs`).
+     - *How it works.* Buddy never becomes administrator. In an administrator window every action ends `NeedsAdmin { window }` (nothing done), so Buddy can ask. On the person's yes it starts its copy (`buddy hands`) through "Run as administrator"; Windows shows UAC. The copy uses its own eyes and hands and talks to Buddy over a private pipe, one JSON line per request (look, act, type, keys, pointer, wheel-until, release pointer, done). The copy keeps its last 4 looks with their pixels and controls snapshot and numbers them; only the control list and texts cross the pipe, and actions name a look by number, so every check and verification happens where the pixels are.
+     - *Guards.* The pipe name is 128 random bits, only the current user may open it, and Buddy creates it before starting the copy, so no one can hold it first (one instance, no remote clients). Buddy accepts only the process it started (pipe client pid), which must say hello with that pid and, if started elevated, be elevated. The copy accepts only a pipe served by its parent running the same buddy.exe: otherwise any program could get a UAC yes for "Buddy" and drive administrator windows through it. The copy works only in the administrator app the person approved (`--only <pid>`): a look at another administrator window is refused and never kept, so nothing can act on it. It has no request to start programs. It exits on done, when Buddy hangs up, after 2 min idle, or 15 min in all, and puts the pointer back first.
+     - *Measured.* 7/7 in `tests/remote.rs`: a pipe name can't be taken twice; both ends see the right process; the copy refuses a pipe served by a non-Buddy program and a name that isn't Buddy's (exits with failure); Buddy reports a copy that never connects; the copy answers, refuses an unknown look, ends on done, on idle (300 ms limit) and on hang-up; Calculator worked only through the copy (copy up and first look 2.5 s): press Seven, click Plus, type `5=`, Escape all **Verified** by read-back, 12 confirmed apart from Buddy's verdict, an evicted look refused, Alt+F4 closed it, the copy ended cleanly with no process left. Unit: requests and looks cross the pipe intact (pixels and snapshot stay); the approved-app scope. Found and fixed on the way: reports dropped empty fields when sent and could not be read back (every omitted field now has a default).
+     - *Left, with you:* the elevated run. Open Task Manager, run `buddy admin-check --close`, say y, approve UAC: Buddy alone must report NeedsAdmin, the copy must see Task Manager's controls and close it, and Buddy must still be a normal program afterwards. In M3 the ask becomes spoken ("Task Manager runs as administrator; may I?").
+3. **Hung apps.** Find why UI Automation sometimes says a just-woken window is gone, and why the two hung-app tests fight over the foreground; make them reliable and run them with everything else. Freeze an app during an action and check the report: "the app stopped responding", not retried, not called done.
+   - **Status (2026-12-23): done and measured** (`tests/frozen_app.rs`, 3 tests, run 3× in a row plus 3 more of the new one).
+     - *The foreground fight:* the tests brought windows forward with `SetForegroundWindow`, which Windows' foreground lock refuses to a background process; whichever test ran second failed. They now use Buddy's own way (UI Automation focus): 6/6 runs got the front.
+     - *"Gone" for a just-woken window:* could not be made to happen on demand (10 freeze/wake rounds polled every 100 ms, with a long-lived and a fresh UI Automation, with and without a look during the freeze: never). What is certain is that saying "the window closed" when Windows still has it is false. Now: a read that UI Automation calls gone while the window exists is read once more after 250 ms (a read changes nothing in the app); if it is still so, the error says the controls can't be read right now, not that the window closed; each case is logged as a warning, so the full runs show how often.
+     - *A hung app gets no input:* before every action Buddy checks that the window answers within 500 ms; if not, it does nothing and says so (input would land whenever the app wakes, out of sight). Measured: type, click, press and keys into a hung app each refused in ~0.5 s; after it woke the field was empty and no press had arrived.
+     - *A hang during an action:* a look at a busy or hung app (`not_responding`) is no change and no settling; Buddy waits for the app up to 10 s and gives it a fresh quiet wait when it answers again. Still hung at the end: `StoppedResponding` (may or may not have happened; not repeated; look again) – it decides before "you used the PC", since the effect is unknown either way. Measured: a press that keeps the app busy 3 s → **Verified** in 3.1 s; a press that hangs it 15 s → StoppedResponding in 12.8 s, and once awake the app shows exactly "Approved 1" (not repeated). A look at a hung app returns in ~1.5 s with the picture, OCR text and the reason.
+     - *A person at the PC:* a case Buddy reports as Interrupted is judged only with evidence – the physical input counted during it; Interrupted with no physical input fails the test.
+4. **Unnamed fields.** WPF does not link a field to its visual label. Name such a field from the label a person reads (left of it or above it), measured on WPF, WinForms and web forms, with no wrong names.
+   - **Status (2026-12-23): done and measured** (`select.rs` `name_from_labels`). A text box, combo box or spin box the app leaves unnamed takes the short label a person reads beside it: the nearest static text left of it on its row, or else just above and aligned with it; never across another control, never a sentence (over 60 characters), never a control's own caption, and a label two fields could claim names neither. Such a name is marked `named_by_layout`, so a guess never passes for the app's own name. Measured: WPF form → exactly "Customer name:" and "PIN:"; a web page's "Reference no." input named, the second input on that row left unnamed; WinForms, Calculator, Character Map and Explorer: no field named from layout (every app's list checked exactly in `real_apps.rs`). 5 unit cases, including the refusals.
+   - *Found on the way:* a web page's two logo links stacked on one box were marked twice; twin controls (one role, one name, one box) are now marked once, keeping the one drawn on top. Buddy (a normal program) can't take the front from an administrator window: that now says so (`AdminInFront`) instead of a bare "could not be brought to the front"; checked in `elevated_app.rs` (a run with you). Windows Terminal once could not be brought to the front; it was closed before it could be looked at again: check with you.
+5. **Settle by events.** Subscribe to UI Automation focus, structure and property events and settle on them instead of 250 ms of stable screen; measure the time saved without new false results.
+   - **Status (2026-12-23): not started.** The decision whether it comes before M3 is open.
+6. **Privacy denylist.** Password managers, banking and any window the person lists are blanked in every frame and left out of every element list before anything leaves the PC; tested with the real apps of that kind on this PC.
+   - **Status (2026-12-23): built and unit-tested; the real-app test was set aside at your request (later, if needed).** `privacy.rs`: built-in password managers (KeePass, KeePassXC, 1Password, Bitwarden, Dashlane, LastPass, Enpass, NordPass, Proton Pass, RoboForm, Keeper, Windows' credential prompt) and titles naming a password or credential manager, plus `[privacy] private` in buddy.toml (program file names or title words). Every private window on screen, dialogs included, is painted black in the frame before OCR or anything else reads it; one in front is never read (no controls, texts or OCR), its title is withheld, and every action into it, or a gesture reaching it, is refused. `buddy see` and the administrator copy use the person's list. Not yet measured on real apps (Credential Manager, a browser's password page, a listed window), nor its cost per look.
+7. **Other scales and screens.** Element boxes within 2 px at 125/150/225% and on a second screen. Not now (your call, 2026-12-23): it changes your display setting, and this PC has one screen. Stays open.
+8. **With you, by hand, last:** the stop hotkey under load, and moving the mouse or typing on purpose while Buddy acts.
+
+## 10b. How Buddy is used (decided 2026-12-23)
+- No app window and no settings screen. Buddy runs in the background; a hotkey (Ctrl+Alt based, the exact keys settled in M3) brings it up to listen; it does the task and says what happened.
+- A small pop-up chat on top may come later, only if it earns its place.
 
 ## 11. Risks and open questions
 - Free Gemini quotas may be too small for daily use. Measure tokens per task in M4, then decide on paid Gemini, Ollama Cloud credits or a local model.

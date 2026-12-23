@@ -24,7 +24,9 @@ pub struct Logging {
 /// Buddy's own crates log at `level`; dependencies only warn.
 fn filter_for(level: LogLevel) -> EnvFilter {
     let l = level.as_str();
-    EnvFilter::new(format!("warn,buddy={l},buddy_core={l},buddy_win={l}"))
+    EnvFilter::new(format!(
+        "warn,buddy={l},buddy_core={l},buddy_win={l},buddy_see={l}"
+    ))
 }
 
 pub fn init(level: LogLevel, dir: &Path) -> anyhow::Result<Logging> {

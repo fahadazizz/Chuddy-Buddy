@@ -26,7 +26,7 @@ use crate::uia::{MAX_VALUE_CHARS, PROPERTIES, UiNode, Uia, clip, node};
 use crate::worker::WorkerError;
 
 /// What to do to an element.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum Verb {
     /// What pressing it means for this control: invoke a button, toggle a
     /// check box, select a list item, open or close a menu.
@@ -58,7 +58,7 @@ impl Verb {
 }
 
 /// The UI Automation pattern that carried the action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum Method {
     Invoke,
     Toggle,
@@ -72,12 +72,15 @@ pub enum Method {
     DefaultAction,
     /// Keys sent to the verified focus (input.rs).
     Keyboard,
-    /// A click with the person's cursor, borrowed and put back (input.rs).
+    /// A gesture with the person's cursor, borrowed and put back
+    /// (pointer.rs).
     Pointer,
+    /// A touch gesture through Windows' synthetic touch input (touch.rs).
+    Touch,
 }
 
 /// What reading the element back after the action showed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum Check {
     /// The element shows the effect, e.g. "now on".
     Confirmed(String),
@@ -122,6 +125,13 @@ pub enum Refusal {
     Denied,
     #[error("the window could not be brought to the front")]
     NotInFront,
+    /// Windows does not let a normal program take the front from a window
+    /// that runs as administrator.
+    #[error(
+        "{window:?} runs as administrator and is in front; Windows doesn't let Buddy switch away \
+         from it. Switch yourself, or let Buddy work as administrator"
+    )]
+    AdminInFront { window: String },
     #[error("the focus is not on the control, so typing would go elsewhere")]
     FocusElsewhere,
 }
@@ -607,6 +617,14 @@ pub(crate) fn bring_to_front(uia: &Uia, window: crate::display::Handle) -> Resul
     // SAFETY: plain query.
     while unsafe { GetForegroundWindow() } != h {
         if Instant::now() >= until {
+            // Say why when it is Windows' rule, not a failure.
+            let front = crate::display::foreground_window();
+            if let Some(f) = front
+                && f.elevated == Some(true)
+                && !crate::elevate::is_elevated()
+            {
+                return Err(Refusal::AdminInFront { window: f.title }.into());
+            }
             return Err(Refusal::NotInFront.into());
         }
         std::thread::sleep(POLL);

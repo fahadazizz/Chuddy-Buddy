@@ -6,7 +6,7 @@ use buddy_win::{Actions, UiNode};
 use serde::Serialize;
 
 /// A control the model can refer to by `id`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct Element {
     /// 1-based mark number, in reading order.
     pub id: u32,
@@ -22,18 +22,22 @@ pub struct Element {
     pub actions: Actions,
     pub value: Option<String>,
     pub checked: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expanded: Option<bool>,
     /// Read-only facts shown inside the control, such as a file row's
     /// "Date modified: 12/23/2026 9:07 AM".
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub details: Vec<String>,
     /// Where text typed "into" this control goes, when that is a field inside
     /// it (a list row's editable Name cell); None: the control itself.
     #[serde(skip)]
     pub text_node: Option<usize>,
+    /// The app gave this field no name; `name` is the label a person reads
+    /// next to it on screen (left of it on its row, or just above it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named_by_layout: bool,
     /// Index of the source node in the UI tree.
     #[serde(skip)]
     pub node: usize,
@@ -81,7 +85,128 @@ fn actionable(n: &UiNode) -> bool {
         // Scrolling is its own action; windows and panes are containers.
         return n.actions.invoke || n.actions.toggle;
     }
-    n.actions.any() || n.role.is_actionable() || (n.focusable && n.role == Role::Document)
+    n.actions.any()
+        || n.role.is_actionable()
+        || (n.focusable && n.role == Role::Document)
+        || is_surface(n)
+}
+
+/// A named surface the person points at and that takes the keyboard focus:
+/// a canvas, a drawing area, a map, an image viewer. It has no UI Automation
+/// action, but pointer gestures (draw, drag, pinch, wheel) act on it.
+fn is_surface(n: &UiNode) -> bool {
+    n.focusable && !n.name.trim().is_empty() && matches!(n.role, Role::Image | Role::Custom)
+}
+
+/// Two controls of one kind, with one name, on one box (a web page's two
+/// logo links stacked on each other) are one thing to a person: one spot,
+/// one name, and a click there reaches the one drawn on top. Keep that one,
+/// the later in tree order, so the model gets one number for it.
+fn drop_twins(kept: &mut Vec<Element>) {
+    let mut i = 0;
+    while i < kept.len() {
+        let twin = kept[i + 1..].iter().any(|k| {
+            k.role == kept[i].role
+                && k.name == kept[i].name
+                && !k.name.is_empty()
+                && k.rect.near(kept[i].rect, SAME_BOX_TOLERANCE)
+        });
+        if twin {
+            let gone = kept.remove(i);
+            if let Some(k) = kept[i..]
+                .iter_mut()
+                .find(|k| k.rect.near(gone.rect, SAME_BOX_TOLERANCE) && k.name == gone.name)
+            {
+                k.focused |= gone.focused;
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// The longest text taken as a field's label: longer is a sentence.
+const LABEL_MAX_CHARS: usize = 60;
+
+/// Names a field the app left unnamed after the label a person reads next to
+/// it: WPF does not tie a text box to its Label, and plain text before a web
+/// input is not its accessible name. Only when it is unambiguous; a wrong
+/// name is worse than none:
+/// - the label is short static text that is not part of another control (a
+///   button's caption, a list row);
+/// - it is the nearest such text left of the field on its row, or else just
+///   above it and aligned with it, with no control between the two;
+/// - no other field claims the same label.
+fn name_from_labels(nodes: &[UiNode], ends: &[usize], kept: &mut [Element]) {
+    let mut part_of_control = vec![false; nodes.len()];
+    for k in kept.iter().filter(|k| !is_container(k.role)) {
+        for p in &mut part_of_control[k.node..ends[k.node]] {
+            *p = true;
+        }
+    }
+    let labels: Vec<(Rect, String)> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(i, n)| n.role == Role::Text && !n.offscreen && !part_of_control[*i])
+        .filter_map(|(_, n)| {
+            let t = n.name.trim();
+            (!t.is_empty() && t.chars().count() <= LABEL_MAX_CHARS && !t.contains('\n'))
+                .then(|| (n.rect, t.to_owned()))
+        })
+        .collect();
+    let mut claims: Vec<(usize, usize)> = Vec::new();
+    for (fi, f) in kept.iter().enumerate() {
+        if !f.name.is_empty() || !matches!(f.role, Role::Edit | Role::ComboBox | Role::Spinner) {
+            continue;
+        }
+        let r = f.rect;
+        let on_row = |l: Rect| (r.y..=r.bottom()).contains(&(l.y + l.h / 2));
+        let left = labels
+            .iter()
+            .enumerate()
+            .filter(|(_, (l, _))| {
+                on_row(*l) && l.right() <= r.x + 2 && r.x - l.right() <= (r.h * 4).clamp(40, 200)
+            })
+            .max_by_key(|(_, (l, _))| l.right())
+            .filter(|(_, (l, _))| {
+                nothing_between(kept, fi, Rect::from_ltrb(l.right(), r.y, r.x, r.bottom()))
+            });
+        let above = || {
+            labels
+                .iter()
+                .enumerate()
+                .filter(|(_, (l, _))| {
+                    l.bottom() <= r.y + 2
+                        && r.y - l.bottom() <= r.h.max(24)
+                        && l.x >= r.x - 8
+                        && l.x <= r.x + r.w / 2
+                })
+                .max_by_key(|(_, (l, _))| l.bottom())
+                .filter(|(_, (l, _))| {
+                    nothing_between(kept, fi, Rect::from_ltrb(r.x, l.bottom(), r.right(), r.y))
+                })
+        };
+        if let Some((li, _)) = left.or_else(above) {
+            claims.push((fi, li));
+        }
+    }
+    for &(fi, li) in &claims {
+        if claims.iter().filter(|(_, l)| *l == li).count() == 1 {
+            kept[fi].name = labels[li].1.clone();
+            kept[fi].named_by_layout = true;
+        }
+    }
+}
+
+/// Whether no control but `me` overlaps `gap` (the space between a field and
+/// its label) by more than a sliver.
+fn nothing_between(kept: &[Element], me: usize, gap: Rect) -> bool {
+    if gap.w <= 0 || gap.h <= 0 {
+        return true;
+    }
+    kept.iter()
+        .enumerate()
+        .all(|(i, k)| i == me || k.rect.intersect(gap).is_none_or(|x| x.w < 3 || x.h < 3))
 }
 
 /// End (exclusive) of each node's subtree in a pre-order list.
@@ -356,6 +481,7 @@ pub fn select(nodes: &[UiNode], visible: Rect, limit: usize) -> Selection {
             expanded: n.expanded,
             details: Vec::new(),
             text_node: None,
+            named_by_layout: false,
             node: i,
         };
         // A wrapper and the control it wraps share one box: keep the inner one,
@@ -376,9 +502,11 @@ pub fn select(nodes: &[UiNode], visible: Rect, limit: usize) -> Selection {
         }
     }
 
+    drop_twins(&mut kept);
     drop_cells_repeating_their_row(nodes, &mut kept);
     drop_covered_containers(nodes, &mut kept);
     attach_details(nodes, &ends, &mut kept);
+    name_from_labels(nodes, &ends, &mut kept);
 
     // Reading order: rows top to bottom (controls whose tops are within half a
     // typical row are one row), then left to right.
@@ -404,7 +532,7 @@ pub fn select(nodes: &[UiNode], visible: Rect, limit: usize) -> Selection {
 
 /// Text the app itself reports through UI Automation: exact, unlike text
 /// read from pixels.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct TextItem {
     pub text: String,
     /// The visible part, in physical virtual-desktop pixels.
@@ -744,6 +872,24 @@ mod tests {
     }
 
     #[test]
+    fn a_named_focusable_surface_is_offered_but_a_picture_is_not() {
+        let mut canvas = node(
+            Role::Image,
+            "Drawing canvas",
+            Rect::new(0, 0, 9, 9),
+            None,
+            1,
+        );
+        canvas.focusable = true;
+        let picture = node(Role::Image, "Logo", Rect::new(0, 0, 9, 9), None, 1);
+        let mut unnamed = node(Role::Custom, "", Rect::new(0, 0, 9, 9), None, 1);
+        unnamed.focusable = true;
+        assert!(actionable(&canvas));
+        assert!(!actionable(&picture));
+        assert!(!actionable(&unnamed));
+    }
+
+    #[test]
     fn keeps_actionable_controls_in_reading_order() {
         let nodes = vec![
             node(Role::Window, "App", SCREEN, None, 0),
@@ -1069,6 +1215,7 @@ mod tests {
             expanded: None,
             details: Vec::new(),
             text_node: None,
+            named_by_layout: false,
             node: 0,
         }
     }
@@ -1190,5 +1337,129 @@ mod tests {
             node(Role::Button, "", SCREEN, Some(0), 1),
         ];
         assert_eq!(subtree_ends(&nodes), [4, 3, 3, 4]);
+    }
+
+    /// A form as WPF reports it: labels are text beside unnamed fields.
+    fn form(extra: Vec<UiNode>) -> Vec<UiNode> {
+        let field = |r: Rect| {
+            let mut n = node(Role::Edit, "", r, Some(0), 1);
+            n.actions.value = true;
+            n.focusable = true;
+            n
+        };
+        let mut nodes = vec![
+            node(Role::Window, "Form", SCREEN, None, 0),
+            node(
+                Role::Text,
+                "Customer name:",
+                Rect::new(20, 50, 120, 24),
+                Some(0),
+                1,
+            ),
+            field(Rect::new(140, 50, 220, 24)),
+            node(Role::Text, "City", Rect::new(20, 100, 60, 18), Some(0), 1),
+            field(Rect::new(20, 120, 220, 24)),
+            // Far from any label: must stay unnamed.
+            field(Rect::new(600, 400, 220, 24)),
+        ];
+        nodes.extend(extra);
+        nodes
+    }
+
+    fn names(sel: &Selection) -> Vec<(String, bool)> {
+        sel.elements
+            .iter()
+            .filter(|e| e.role == Role::Edit)
+            .map(|e| (e.name.clone(), e.named_by_layout))
+            .collect()
+    }
+
+    #[test]
+    fn an_unnamed_field_takes_the_label_beside_or_above_it_and_says_so() {
+        let sel = select(&form(vec![]), SCREEN, 50);
+        assert_eq!(
+            names(&sel),
+            [
+                ("Customer name:".to_owned(), true),
+                ("City".to_owned(), true),
+                (String::new(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_label_is_taken_across_a_control_or_shared_or_from_a_caption() {
+        let mut button = node(Role::Button, "", Rect::new(500, 400, 80, 24), Some(0), 1);
+        button.actions.invoke = true;
+        let caption = node(Role::Text, "Go", Rect::new(510, 403, 60, 18), Some(6), 2);
+        // A button between a label and the far field; its caption is no label.
+        let blocked = form(vec![
+            node(
+                Role::Text,
+                "Far label",
+                Rect::new(420, 400, 70, 24),
+                Some(0),
+                1,
+            ),
+            button,
+            caption,
+        ]);
+        let sel = select(&blocked, SCREEN, 50);
+        assert_eq!(names(&sel)[2], (String::new(), false), "{:?}", names(&sel));
+
+        // One label, a field right of it and another just under it: it could
+        // be either's, so it names neither.
+        let mut shared = form(vec![]);
+        let mut under = shared[2].clone();
+        under.rect = Rect::new(20, 76, 220, 22);
+        shared.insert(3, under);
+        let sel = select(&shared, SCREEN, 50);
+        let n = names(&sel);
+        assert_eq!(n[0], (String::new(), false), "{n:?}");
+        assert_eq!(n[1], (String::new(), false), "{n:?}");
+        assert_eq!(n[2], ("City".to_owned(), true), "{n:?}");
+
+        // A sentence is not a label, and a named field keeps its own name.
+        let mut prose = form(vec![]);
+        prose[1].name =
+            "Please enter the full name of the customer as it appears on the invoice".into();
+        prose[4].name = "Town".into();
+        let sel = select(&prose, SCREEN, 50);
+        let n = names(&sel);
+        assert_eq!(n[0], (String::new(), false));
+        assert_eq!(n[1], ("Town".to_owned(), false));
+    }
+
+    #[test]
+    fn twin_controls_on_one_box_are_marked_once_and_different_ones_stay() {
+        let link = |name: &str, r: Rect| {
+            let mut n = node(Role::Hyperlink, name, r, Some(0), 1);
+            n.actions.invoke = true;
+            n.focusable = true;
+            n
+        };
+        let logo = Rect::new(73, 101, 77, 24);
+        let nodes = vec![
+            node(Role::Window, "Page", SCREEN, None, 0),
+            link("Brave logo", logo),
+            link("Brave logo", logo),
+            // Same box, other name; same name, other box: both stay.
+            link("Home", logo),
+            link("Brave logo", Rect::new(300, 101, 77, 24)),
+        ];
+        let sel = select(&nodes, SCREEN, 50);
+        let got: Vec<_> = sel
+            .elements
+            .iter()
+            .map(|e| (e.name.as_str(), e.rect.x, e.node))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("Brave logo", 73, 2),
+                ("Home", 73, 3),
+                ("Brave logo", 300, 4)
+            ]
+        );
     }
 }

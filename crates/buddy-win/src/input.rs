@@ -39,8 +39,18 @@ pub enum InputError {
     Blocked,
     #[error("Buddy could not confirm it can see your mouse and keyboard, so it stopped")]
     NotWatching,
-    #[error("something covers that spot, so a click would land on another window")]
+    #[error(
+        "something covers that spot, so the pointer would land on another window; Buddy did not press there"
+    )]
     Covered,
+    #[error(
+        "you used the mouse or keyboard during the gesture; Buddy stopped, let go of every button and key, and left the pointer to you"
+    )]
+    TookOver,
+    #[error("the window is no longer in front; Buddy did not start the gesture")]
+    NotInFront,
+    #[error("that point is off every screen")]
+    OffScreen,
 }
 
 /// How long the hooks get to see input Buddy sent.
@@ -48,7 +58,7 @@ const SEEN_WITHIN: Duration = Duration::from_millis(250);
 
 /// Sends `events`, then makes sure the hooks saw them: otherwise Buddy can't
 /// tell the person's input from its own, and stops (reinstalling the hooks).
-fn send_watched(events: &[INPUT]) -> Result<(), InputError> {
+pub(crate) fn send_watched(events: &[INPUT]) -> Result<(), InputError> {
     let at = presence::now();
     send(events)?;
     if presence::confirm_seen(at, SEEN_WITHIN) {
@@ -95,6 +105,11 @@ fn extended(vk: u16) -> bool {
     )
 }
 
+/// A key down or up event, by virtual key with its scan code.
+pub(crate) fn key_event(vk: u16, up: bool) -> INPUT {
+    vk_event(vk, up)
+}
+
 fn vk_event(vk: u16, up: bool) -> INPUT {
     // SAFETY: pure lookup in the current keyboard layout.
     let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) } as u16;
@@ -108,7 +123,7 @@ fn vk_event(vk: u16, up: bool) -> INPUT {
     key(vk, scan, flags)
 }
 
-fn send(events: &[INPUT]) -> Result<(), InputError> {
+pub(crate) fn send(events: &[INPUT]) -> Result<(), InputError> {
     if events.is_empty() {
         return Ok(());
     }
@@ -215,64 +230,8 @@ pub fn press(window: Handle, chord: Chord) -> Result<(), InputError> {
 /// mouse meanwhile (then it is theirs, and stays where they put it). The
 /// spot must show `window` itself, not something on top of it.
 pub fn click(window: Handle, at: buddy_core::Point) -> Result<(), InputError> {
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
-        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GA_ROOT, GetAncestor, GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN,
-        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, WindowFromPoint,
-    };
-
-    let started = presence::now();
-    if !in_front(window) {
-        return Err(InputError::FrontChanged { typed: 0, total: 1 });
-    }
-    // SAFETY: plain queries.
-    let (hit, saved, v) = unsafe {
-        let hit = GetAncestor(WindowFromPoint(POINT { x: at.x, y: at.y }), GA_ROOT);
-        let mut saved = POINT::default();
-        let _ = GetCursorPos(&mut saved);
-        let v = (
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2),
-            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2),
-        );
-        (hit, saved, v)
-    };
-    if hit.0 as isize != window.0 {
-        return Err(InputError::Covered);
-    }
-    // Absolute coordinates run 0..=65535 across the whole virtual desktop.
-    let norm =
-        |p: i32, origin: i32, size: i32| ((p - origin) as i64 * 65535 / (size - 1) as i64) as i32;
-    let mouse = |flags: MOUSE_EVENT_FLAGS| INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: norm(at.x, v.0, v.2),
-                dy: norm(at.y, v.1, v.3),
-                mouseData: 0,
-                dwFlags: flags | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    let sent = send_watched(&[
-        mouse(MOUSEEVENTF_MOVE),
-        mouse(MOUSEEVENTF_LEFTDOWN),
-        mouse(MOUSEEVENTF_LEFTUP),
-    ]);
-    if presence::active_since(started) {
-        // Their hand is on the mouse: never pull the cursor away from it.
-        return Err(InputError::PersonActive { typed: 0, total: 1 });
-    }
-    // SAFETY: puts the cursor back where the person left it.
-    let _ = unsafe { SetCursorPos(saved.x, saved.y) };
-    sent
+    use crate::pointer::{Button, click_steps, gesture};
+    gesture(window, &[], &click_steps(at, Button::Left, 1, &[]))
 }
 
 #[cfg(test)]

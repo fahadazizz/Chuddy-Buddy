@@ -14,13 +14,13 @@ use windows::Security::Cryptography::CryptographicBuffer;
 use crate::capture::Frame;
 use crate::worker::{Worker, WorkerError};
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct OcrWord {
     pub text: String,
     pub rect: Rect,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct OcrLine {
     pub text: String,
     /// Bounds of all its words, physical pixels on the virtual desktop.

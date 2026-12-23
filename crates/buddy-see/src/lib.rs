@@ -2,8 +2,11 @@
 //! UI Automation and OCR, with numbered controls a model can refer to.
 
 pub mod check;
+pub mod gesture;
 pub mod hands;
 pub mod marks;
+pub mod privacy;
+pub mod remote;
 pub mod select;
 
 use std::collections::HashSet;
@@ -21,7 +24,7 @@ use serde::Serialize;
 pub use select::{Element, Selection, TextItem, select, select_texts};
 
 /// Which pixels OCR reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, serde::Deserialize)]
 pub enum OcrScope {
     /// The active window's visible part; the whole screen when no window is
     /// active. Other windows' text stays out of what the model is told: on
@@ -59,7 +62,7 @@ impl Default for Options {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
 pub struct Timings {
     pub capture_ms: f64,
     pub uia_ms: f64,
@@ -68,7 +71,7 @@ pub struct Timings {
 }
 
 /// Everything Buddy knows about the screen at one moment.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, serde::Deserialize)]
 pub struct Observation {
     pub monitor: Monitor,
     pub window: Option<WindowInfo>,
@@ -89,10 +92,23 @@ pub struct Observation {
     pub timings: Timings,
     /// Why parts of the picture may be missing, in plain words.
     pub warnings: Vec<String>,
+    /// The app in front did not answer UI Automation: its controls are
+    /// missing from this look because it is busy or hung, not because they
+    /// are gone.
+    #[serde(default)]
+    pub not_responding: bool,
+    /// The window in front is private (privacy.rs): blacked out, unread,
+    /// and Buddy does not act in it.
+    #[serde(default)]
+    pub private: bool,
     /// The UI Automation snapshot the elements came from: actions on them go
     /// through it (hands.rs). None when the controls couldn't be read.
     #[serde(skip)]
     pub tree: Option<u64>,
+    /// When the look was taken by Buddy's elevated copy (remote.rs): its
+    /// number there, which actions on it name. None for a look taken here.
+    #[serde(default)]
+    pub remote: Option<u64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -114,6 +130,11 @@ pub struct Eyes {
     warmed: Mutex<HashSet<buddy_win::Handle>>,
     /// How fast each app showed the effect of recent actions (hands.rs).
     pace: Mutex<std::collections::HashMap<String, Vec<std::time::Duration>>>,
+    /// The person's cursor, left where a hover rested so what it opened
+    /// stays open for the next gesture (hands.rs).
+    parked: hands::Parked,
+    /// Windows never looked at or acted in (privacy.rs).
+    privacy: privacy::Privacy,
 }
 
 /// Chromium (Chrome, Edge, Brave, Electron apps) builds its accessibility tree
@@ -165,11 +186,37 @@ impl Eyes {
         Self::default()
     }
 
+    /// Eyes that also keep out of the windows the person listed (buddy.toml
+    /// `[privacy] private`), besides the built-in password managers.
+    pub fn with_privacy(listed: &[String]) -> Self {
+        Self {
+            privacy: privacy::Privacy::new(listed),
+            ..Self::default()
+        }
+    }
+
+    /// Whether Buddy keeps out of this window.
+    pub fn is_private(&self, w: &buddy_win::WindowInfo) -> bool {
+        self.privacy.is_private(w)
+    }
+
     /// Looks at the monitor holding the foreground window (or the primary one).
     pub async fn look(&self, options: Options) -> Result<Observation, SeeError> {
         let started = Instant::now();
         let mut warnings = Vec::new();
-        let window = foreground_window();
+        let mut window = foreground_window();
+        // A private window in front: never read, its title withheld.
+        let private = window.as_ref().is_some_and(|w| self.privacy.is_private(w));
+        if private {
+            if let Some(w) = window.as_mut() {
+                w.title = privacy::PRIVATE_TITLE.to_owned();
+            }
+            warnings.push(
+                "the window in front is private (a password manager or one you listed): Buddy \
+                 does not look at it or act in it"
+                    .to_owned(),
+            );
+        }
         let all = monitors();
         let monitor = window
             .as_ref()
@@ -181,7 +228,7 @@ impl Eyes {
         // A window we may read: visible, not minimized, not hidden by the shell.
         let readable = window
             .as_ref()
-            .filter(|w| w.visible && !w.minimized && !w.cloaked);
+            .filter(|w| w.visible && !w.minimized && !w.cloaked && !private);
         if let Some(w) = &window
             && w.elevated == Some(true)
         {
@@ -199,13 +246,22 @@ impl Eyes {
         };
         let ocr_area = match scope {
             OcrScope::ActiveWindow => readable.and_then(|w| w.rect.intersect(monitor.rect)),
+            OcrScope::Screen if private => None,
             OcrScope::Screen => Some(monitor.rect),
         };
 
         // OCR starts as soon as the frame exists and runs alongside UI Automation.
         let capture_and_read = async {
             let t = Instant::now();
-            let frame = self.capturer.monitor(&monitor).await;
+            let mut frame = self.capturer.monitor(&monitor).await;
+            // Private windows go black before anything reads the pixels.
+            if let Ok(f) = frame.as_mut() {
+                for w in buddy_win::visible_windows() {
+                    if self.privacy.is_private(&w) {
+                        f.blank(w.rect);
+                    }
+                }
+            }
             let capture_time = t.elapsed();
             let pixels = match (&frame, options.ocr, ocr_area) {
                 (Ok(f), true, Some(area)) => f.crop(area),
@@ -252,6 +308,7 @@ impl Eyes {
             truncated: false,
         };
         let tree_id = tree.as_ref().and_then(|t| t.as_ref().ok()).map(|t| t.id);
+        let mut not_responding = false;
         let (selection, app_texts) = match tree {
             Some(Ok(tree)) => {
                 if tree.truncated {
@@ -276,6 +333,7 @@ impl Eyes {
                 (selection, texts)
             }
             Some(Err(e)) => {
+                not_responding = matches!(e, buddy_win::UiaError::NotResponding);
                 warnings.push(e.to_string());
                 (empty(), Vec::new())
             }
@@ -313,12 +371,36 @@ impl Eyes {
                 total_ms: ms(started.elapsed()),
             },
             warnings,
+            not_responding,
+            private,
             tree: tree_id,
+            remote: None,
         })
     }
 }
 
 impl Observation {
+    /// This look without its pixels or controls snapshot: what crosses to
+    /// another process (remote.rs).
+    pub fn without_pixels(&self) -> Self {
+        Self {
+            monitor: self.monitor.clone(),
+            window: self.window.clone(),
+            frame: Frame::default(),
+            elements: self.elements.clone(),
+            elements_truncated: self.elements_truncated,
+            app_texts: self.app_texts.clone(),
+            ocr_texts: self.ocr_texts.clone(),
+            ocr_scope: self.ocr_scope,
+            timings: self.timings.clone(),
+            warnings: self.warnings.clone(),
+            not_responding: self.not_responding,
+            private: self.private,
+            tree: None,
+            remote: self.remote,
+        }
+    }
+
     /// The observation as compact text for a language model.
     pub fn describe(&self) -> String {
         let mut out = String::new();
@@ -462,6 +544,7 @@ mod tests {
             expanded: None,
             details: Vec::new(),
             text_node: None,
+            named_by_layout: false,
             node: 0,
         }];
         let lines = vec![
@@ -498,6 +581,7 @@ mod tests {
                 "Size: 1 KB".into(),
             ],
             text_node: None,
+            named_by_layout: false,
             node: 0,
         };
         let lines = vec![

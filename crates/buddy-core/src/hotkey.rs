@@ -7,10 +7,20 @@ use std::fmt;
 
 /// Modifier flags. The bit values match Win32 `MOD_ALT`, `MOD_CONTROL`,
 /// `MOD_SHIFT` and `MOD_WIN`, so they can be passed to `RegisterHotKey` as is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub struct Modifiers(u8);
 
+impl std::ops::BitOr for Modifiers {
+    type Output = Self;
+    fn bitor(self, other: Self) -> Self {
+        self.with(other)
+    }
+}
+
 impl Modifiers {
+    pub const NONE: Self = Self(0);
     pub const ALT: Self = Self(0x1);
     pub const CTRL: Self = Self(0x2);
     pub const SHIFT: Self = Self(0x4);

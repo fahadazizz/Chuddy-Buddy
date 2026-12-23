@@ -132,6 +132,7 @@ mod tests {
             expanded: None,
             details: Vec::new(),
             text_node: None,
+            named_by_layout: false,
             node: 0,
         }
     }
@@ -186,7 +187,10 @@ mod tests {
                 ..Timings::default()
             },
             warnings: Vec::new(),
+            not_responding: false,
+            private: false,
             tree: None,
+            remote: None,
         }
     }
 
