@@ -256,6 +256,17 @@ pub struct AgentConfig {
     /// After the key comes up, frames captured before it still belong to the
     /// turn; the turn ends by this long after even if the microphone stalls.
     pub end_grace: Duration,
+    /// People let go of the key as their last word is still sounding (seen:
+    /// 4 of 9 real turns lost their end, and Gemini once said the question
+    /// was cut off). While the person is still speaking after the release
+    /// the turn goes on, up to this long; if they had finished, it ends at
+    /// once, as before.
+    pub tail_max: Duration,
+    /// ...and it ends once this long has passed without speech, counted
+    /// from before the release too: words have quiet moments inside them
+    /// (the closure before a "k", a soft "f" or "n"), which a turn ending
+    /// at the first quiet frame cut off (measured: 4 of 10 last words lost).
+    pub tail_hang: Duration,
     /// Said (24 kHz mono 16-bit PCM, made offline) when a turn can't reach
     /// Gemini; `None` says nothing (the turn still ends as
     /// [`Outcome::Unreachable`]).
@@ -277,6 +288,8 @@ impl Default for AgentConfig {
         Self {
             preroll: Duration::from_millis(150),
             end_grace: Duration::from_millis(200),
+            tail_max: Duration::from_millis(500),
+            tail_hang: Duration::from_millis(200),
             unreachable_line: None,
             unreachable_after: Duration::from_secs(3),
             answer_within: Duration::from_secs(10),
@@ -326,6 +339,9 @@ pub struct TurnRecord {
     pub answer_ms: Option<i64>,
     /// From the key's release to the turn's end being sent.
     pub end_sent_ms: Option<i64>,
+    /// How long the person went on speaking after the release (sent as
+    /// part of the turn); `None` when they had finished.
+    pub tail_ms: Option<i64>,
     pub notes: Vec<&'static str>,
     /// Gemini spoke without being asked: the answer of a non-blocking tool
     /// that finished after the turn that called it.
@@ -371,6 +387,9 @@ fn bytes(pcm: &[i16]) -> Vec<u8> {
 
 /// Every sample within ±2 (-84 dBFS): Windows' processing gated the sound
 /// off. No microphone's own noise is that quiet.
+/// One microphone frame: 20 ms.
+const FRAME_LEN: Duration = Duration::from_millis(20);
+
 fn digital_silence(pcm: &[i16]) -> bool {
     pcm.iter().all(|&x| x.unsigned_abs() <= 2)
 }
@@ -409,6 +428,16 @@ struct Turn {
     silent: u32,
     first_sound: Option<Instant>,
     peak: f64,
+    /// Each frame's level (dBFS) and when it was captured.
+    levels: Vec<(Instant, f64)>,
+    /// The room's level in the second before the press.
+    room: Vec<f64>,
+    /// Set at the release: the level that counts as speech, and the last
+    /// frame that was speech (before or after the release).
+    speech_level: Option<f64>,
+    last_speech: Option<Instant>,
+    /// The last frame of speech after the release.
+    tail_until: Option<Instant>,
     heard: String,
     said: String,
     notes: Vec<&'static str>,
@@ -434,6 +463,11 @@ impl Turn {
             silent: 0,
             first_sound: None,
             peak: f64::NEG_INFINITY,
+            levels: Vec::new(),
+            room: Vec::new(),
+            speech_level: None,
+            last_speech: None,
+            tail_until: None,
             heard: String::new(),
             said: String::new(),
             notes: Vec::new(),
@@ -452,6 +486,52 @@ impl Turn {
             self.first_sound = Some(f.captured_at);
         }
         self.peak = self.peak.max(dbfs(&f.pcm));
+        self.levels.push((f.captured_at, dbfs(&f.pcm)));
+    }
+
+    /// The level that counts as speech: 10 dB over the room's background,
+    /// taken as the quietest tenth of the turn's frames and of the second
+    /// before the press (the microphone is always open), so a turn spoken
+    /// without pauses still has its background; never below -55 dBFS.
+    fn speech_level(&self) -> f64 {
+        let mut all: Vec<f64> = self
+            .room
+            .iter()
+            .copied()
+            .chain(self.levels.iter().map(|l| l.1))
+            .collect();
+        let floor = if all.len() >= 10 {
+            all.sort_by(f64::total_cmp);
+            all[all.len() / 10]
+        } else {
+            -60.0
+        };
+        (floor + 10.0).max(-55.0)
+    }
+
+    /// A frame captured `after` the release: whether it still belongs to
+    /// the turn. It does until `hang` has passed without speech, counting
+    /// the speech before the release, and never past `max`. A person who
+    /// had finished `hang` or more before the release is not waited for.
+    fn tail(&mut self, f: &Frame, after: Duration, max: Duration, hang: Duration) -> bool {
+        let level = match self.speech_level {
+            Some(l) => l,
+            None => {
+                let l = self.speech_level();
+                self.speech_level = Some(l);
+                self.last_speech = self.levels.iter().rev().find(|x| x.1 >= l).map(|x| x.0);
+                l
+            }
+        };
+        if after >= max {
+            return false;
+        }
+        if dbfs(&f.pcm) >= level {
+            self.last_speech = Some(f.captured_at);
+            self.tail_until = Some(f.captured_at);
+        }
+        self.last_speech
+            .is_some_and(|t| f.captured_at.saturating_duration_since(t) < hang)
     }
 
     /// Gemini speaking unasked, from now.
@@ -485,6 +565,8 @@ impl Turn {
             connected_ms: since(self.connected),
             answer_ms: after_release(self.first_audio),
             end_sent_ms: after_release(self.end_sent),
+            // Up to the end of the last frame of speech.
+            tail_ms: after_release(self.tail_until.map(|t| t + FRAME_LEN)),
             notes: self.notes,
             follow_up: self.follow_up,
         }
@@ -592,7 +674,14 @@ pub async fn run<O: Out + ?Sized>(
                     Input::Quit => break,
                     Input::Cut => session.cut(),
                     Input::Frame(f) => {
-                        if let Some(end) = ending && f.captured_at >= end {
+                        let ends = match ending {
+                            Some(end) if f.captured_at >= end => {
+                                let after = f.captured_at.saturating_duration_since(end);
+                                !turn.as_mut().is_some_and(|t| t.tail(&f, after, cfg.tail_max, cfg.tail_hang))
+                            }
+                            _ => false,
+                        };
+                        if ends {
                             session.activity_end();
                             if let Some(t) = turn.as_mut() {
                                 t.end_sent = Some(Instant::now());
@@ -651,6 +740,13 @@ pub async fn run<O: Out + ?Sized>(
                         let mut t = Turn::new(turns, pressed_at);
                         let from = pressed_at.checked_sub(cfg.preroll).unwrap_or(pressed_at);
                         judge.key_down(from);
+                        // The room before the press: its level only.
+                        t.room.extend(
+                            preroll
+                                .iter()
+                                .filter(|f| f.captured_at < from)
+                                .map(|f| dbfs(&f.pcm)),
+                        );
                         for f in preroll.drain(..).filter(|f| f.captured_at >= from) {
                             t.frame(&f);
                             session.audio(bytes(&f.pcm));
@@ -662,7 +758,7 @@ pub async fn run<O: Out + ?Sized>(
                     Input::Talk(Talk::End { released_at }) => {
                         // Keep sending what was captured up to the release.
                         ending = Some(released_at);
-                        ending_by = Some(tokio::time::Instant::now() + cfg.end_grace);
+                        ending_by = Some(tokio::time::Instant::now() + cfg.tail_max + cfg.end_grace);
                         judge.key_up(released_at + cfg.end_grace);
                         if let Some(t) = turn.as_mut() {
                             t.released = Some(released_at);
@@ -741,8 +837,10 @@ pub async fn run<O: Out + ?Sized>(
                 match event {
                     Event::Audio(pcm) => {
                         replying = true;
-                        if hush {
-                            tracing::debug!(target: "buddy::voice", "answer audio dropped: stopped or given up");
+                        if hush || discard {
+                            // The rest of an answer that was stopped, given
+                            // up or spoken over: not this turn's.
+                            tracing::debug!(target: "buddy::voice", "answer audio dropped: stopped, given up or spoken over");
                         } else if talking {
                             // The person is talking: their turn isn't over,
                             // so this answers an earlier one. Not over them.
@@ -751,7 +849,7 @@ pub async fn run<O: Out + ?Sized>(
                             {
                                 t.notes.push(DROPPED_WHILE_TALKING);
                             }
-                        } else if !discard {
+                        } else {
                             if turn.is_none() && !talking {
                                 // Gemini speaks unasked: a non-blocking
                                 // tool's answer arriving after its turn.

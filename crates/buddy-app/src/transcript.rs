@@ -166,6 +166,7 @@ mod tests {
             connected_ms: Some(300),
             answer_ms: Some(750),
             end_sent_ms: Some(20),
+            tail_ms: None,
             notes: vec![],
             follow_up: false,
         }

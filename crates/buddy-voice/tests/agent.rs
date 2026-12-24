@@ -171,6 +171,33 @@ impl Rig {
         }
     }
 
+    /// `n` frames of the room's quiet (not digital silence), about -55 dBFS.
+    fn quiet(&mut self, n: usize) {
+        for _ in 0..n {
+            let pcm = (0..320).map(|i| ((i % 7) * 20 - 60) as i16).collect();
+            self.tx
+                .send(Input::Frame(Frame {
+                    pcm,
+                    captured_at: self.clock,
+                }))
+                .unwrap();
+            self.clock += FRAME;
+        }
+    }
+
+    /// `n` frames of digital silence.
+    fn silence(&mut self, n: usize) {
+        for _ in 0..n {
+            self.tx
+                .send(Input::Frame(Frame {
+                    pcm: vec![0; 320],
+                    captured_at: self.clock,
+                }))
+                .unwrap();
+            self.clock += FRAME;
+        }
+    }
+
     fn press(&self) {
         self.tx
             .send(Input::Talk(Talk::Start {
@@ -260,7 +287,8 @@ impl Rig {
 }
 
 /// A turn sends exactly the speech from 150 ms before the press up to the
-/// release, nothing before or after, and Buddy's answer is played.
+/// release, nothing before, nothing of the quiet after, and Buddy's answer
+/// is played.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_key_sends_its_speech_and_buddy_answers() {
     let mut rig = Rig::start(0).await;
@@ -268,7 +296,7 @@ async fn a_held_key_sends_its_speech_and_buddy_answers() {
     rig.press();
     rig.speak(50); // 1 s held
     rig.release();
-    rig.speak(10); // after the release: not part of the turn
+    rig.quiet(10); // after the release, finished: not part of the turn
     rig.wait("an answer", Duration::from_secs(5), |r| {
         r.turns().len() == 1
     })
@@ -1317,4 +1345,188 @@ async fn an_answer_cut_off_for_good_is_told_and_ended() {
     assert!(turns[0].notes.contains(&"couldn't reach Gemini; said so"));
     assert!(out.flushes().is_empty(), "what was received still played");
     assert_eq!(out.played(), received + LINE, "then the line, once");
+}
+
+/// The person lets go of the key while their last word still sounds: the
+/// rest of the word is sent with the turn, which ends 200 ms after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_word_still_sounding_at_the_release_is_sent_whole() {
+    let mut rig = Rig::start(0).await;
+    rig.quiet(20); // the room before the press
+    rig.press();
+    rig.speak(25); // 0..480 ms
+    rig.release(); // at 500
+    rig.speak(10); // the end of the last word: 500..680
+    rig.quiet(15);
+    rig.wait("an answer", Duration::from_secs(5), |r| {
+        r.turns().len() == 1
+    })
+    .await;
+    let (_, _, turns) = rig.quit().await;
+    let t = &turns[0];
+    assert_eq!(t.outcome, Outcome::Answered);
+    // Preroll 7, held 25, the word's end 10, then quiet until 200 ms after
+    // the last speech (frames at 700..860: 9).
+    assert_eq!(
+        t.said,
+        format!("heard {} bytes", (7 + 25 + 10 + 9) * FRAME_BYTES),
+        "{t:#?}"
+    );
+    assert_eq!(t.tail_ms, Some(200), "{t:#?}");
+}
+
+/// Finished speaking 200 ms or more before the release: the turn ends at
+/// the first frame after it, as before: nothing waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_finished_before_the_release_ends_at_once() {
+    let mut rig = Rig::start(0).await;
+    rig.quiet(20);
+    rig.press();
+    rig.speak(25);
+    rig.quiet(10);
+    rig.release();
+    rig.quiet(10);
+    rig.wait("an answer", Duration::from_secs(5), |r| {
+        r.turns().len() == 1
+    })
+    .await;
+    let (_, _, turns) = rig.quit().await;
+    let t = &turns[0];
+    assert_eq!(
+        t.said,
+        format!("heard {} bytes", 42 * FRAME_BYTES),
+        "{t:#?}"
+    );
+    assert_eq!(t.tail_ms, None, "{t:#?}");
+}
+
+/// Finished 100 ms before the release: waited for only the rest of the
+/// 200 ms, in case the word wasn't over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_finished_just_before_the_release_waits_only_the_rest() {
+    let mut rig = Rig::start(0).await;
+    rig.quiet(20);
+    rig.press();
+    rig.speak(25); // last speech at 480
+    rig.quiet(5); // 500..580
+    rig.release(); // at 600
+    rig.quiet(15);
+    rig.wait("an answer", Duration::from_secs(5), |r| {
+        r.turns().len() == 1
+    })
+    .await;
+    let (_, _, turns) = rig.quit().await;
+    let t = &turns[0];
+    // Frames at 600..660 (4) are within 200 ms of the last speech; 680 ends it.
+    assert_eq!(
+        t.said,
+        format!("heard {} bytes", (7 + 25 + 5 + 4) * FRAME_BYTES),
+        "{t:#?}"
+    );
+    assert_eq!(t.tail_ms, None, "{t:#?}");
+}
+
+/// Sound that never stops after the release (the person talking on, or a
+/// loud room) is sent for at most `tail_max`, then the turn ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn sound_after_the_release_is_sent_for_at_most_half_a_second() {
+    let mut rig = Rig::start(0).await;
+    rig.quiet(20);
+    rig.press();
+    rig.speak(25);
+    rig.release();
+    rig.speak(60); // 1.2 s more
+    rig.wait("an answer", Duration::from_secs(5), |r| {
+        r.turns().len() == 1
+    })
+    .await;
+    let (_, _, turns) = rig.quit().await;
+    let t = &turns[0];
+    // 500 ms after the release: 25 frames.
+    assert_eq!(
+        t.said,
+        format!("heard {} bytes", (7 + 25 + 25) * FRAME_BYTES),
+        "{t:#?}"
+    );
+    assert_eq!(t.tail_ms, Some(500), "{t:#?}");
+}
+
+/// A quiet moment inside the last word (the closure before a "k") doesn't
+/// end the turn: the rest of the word is still sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_moment_inside_the_last_word_does_not_end_the_turn() {
+    let mut rig = Rig::start(0).await;
+    rig.quiet(20);
+    rig.press();
+    rig.speak(25);
+    rig.release(); // at 500
+    rig.speak(3); // 500..540
+    rig.quiet(5); // 560..640: 100 ms of closure
+    rig.speak(3); // 660..700
+    rig.quiet(15);
+    rig.wait("an answer", Duration::from_secs(5), |r| {
+        r.turns().len() == 1
+    })
+    .await;
+    let (_, _, turns) = rig.quit().await;
+    let t = &turns[0];
+    // Then quiet frames at 720..880 (9); 900 ends it.
+    assert_eq!(
+        t.said,
+        format!("heard {} bytes", (7 + 25 + 3 + 5 + 3 + 9) * FRAME_BYTES),
+        "{t:#?}"
+    );
+    assert_eq!(t.tail_ms, Some(220), "{t:#?}");
+}
+
+/// A long turn spoken without a pause: the room's level comes from the
+/// moment before the press, so the last word's end is still told from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_spoken_without_pauses_still_keeps_its_last_word() {
+    let mut rig = Rig::start(0).await;
+    rig.quiet(40); // the room, the second before the press
+    rig.press();
+    rig.speak(80); // 1.6 s without a pause
+    rig.release(); // at 1600
+    rig.speak(8); // 1600..1740
+    rig.quiet(15);
+    rig.wait("an answer", Duration::from_secs(5), |r| {
+        r.turns().len() == 1
+    })
+    .await;
+    let (_, _, turns) = rig.quit().await;
+    let t = &turns[0];
+    assert_eq!(
+        t.said,
+        format!("heard {} bytes", (7 + 80 + 8 + 9) * FRAME_BYTES),
+        "{t:#?}"
+    );
+    assert_eq!(t.tail_ms, Some(160), "{t:#?}");
+}
+
+/// The microphone can deliver digital silence between words (the fed
+/// microphone always does): it counts as quiet, so speech is still told
+/// from it and the last word is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn digital_silence_counts_as_the_rooms_quiet() {
+    let mut rig = Rig::start(0).await;
+    // Nothing before the press: only the turn's own silence is the room.
+    rig.press();
+    rig.silence(5);
+    rig.speak(25); // 100..580
+    rig.release(); // at 600
+    rig.speak(5); // 600..680
+    rig.silence(15);
+    rig.wait("an answer", Duration::from_secs(5), |r| {
+        r.turns().len() == 1
+    })
+    .await;
+    let (_, _, turns) = rig.quit().await;
+    let t = &turns[0];
+    assert_eq!(
+        t.said,
+        format!("heard {} bytes", (5 + 25 + 5 + 9) * FRAME_BYTES),
+        "{t:#?}"
+    );
+    assert_eq!(t.tail_ms, Some(100), "{t:#?}");
 }

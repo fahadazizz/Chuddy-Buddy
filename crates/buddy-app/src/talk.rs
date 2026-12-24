@@ -92,6 +92,11 @@ fn report(t: &TurnRecord, stats: &mut Stats) {
             Some(s) => format!("answer began {l} ms after release (end sent at {s} ms)"),
             None => format!("answer began {l} ms after release"),
         });
+        if let Some(tail) = t.tail_ms {
+            m.push(format!(
+                "you were still speaking at the release: {tail} ms more sent"
+            ));
+        }
         if matches!(
             t.outcome,
             Outcome::Answered | Outcome::Interrupted | Outcome::Quit

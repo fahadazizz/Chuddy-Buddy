@@ -51,6 +51,37 @@ const FRAME: Duration = Duration::from_millis(20);
 /// Pass lines (PLAN.md, M3 Accept).
 const BARGE_IN_WITHIN: Duration = Duration::from_millis(100);
 const STOP_WITHIN: Duration = Duration::from_millis(800);
+/// Early-release questions in every run (whatever `--trials` says).
+const EARLY_TRIALS: usize = 10;
+/// The key comes up this long before the last word ends.
+const RELEASE_EARLY: Duration = Duration::from_millis(250);
+/// Words that can't be guessed from the rest of the question.
+const LAST_WORDS: &[&str] = &[
+    "pomegranate",
+    "saxophone",
+    "lighthouse",
+    "cinnamon",
+    "telescope",
+    "avalanche",
+    "marigold",
+    "porcupine",
+    "trampoline",
+    "kaleidoscope",
+    "watermelon",
+    "harmonica",
+    "chandelier",
+    "accordion",
+    "sycamore",
+    "tangerine",
+    "submarine",
+    "caterpillar",
+    "periscope",
+    "lavender",
+];
+/// After a stop, the next question's answer begins within this of the
+/// key's release (a judgement: ordinary answers began 0.7-1.1 s after it;
+/// the one slow case seen took 4.3 s).
+const AFTER_STOP_WITHIN: Duration = Duration::from_millis(2000);
 
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
@@ -100,6 +131,9 @@ fn speech(text: &str) -> Result<Vec<i16>, String> {
 struct Say {
     pcm: Arc<Vec<i16>>,
     key: bool,
+    /// Let go of the key this long before the words end (people release
+    /// as the last word still sounds); zero: 200 ms after they end.
+    early: Duration,
     done: oneshot::Sender<Spoken>,
 }
 
@@ -121,6 +155,8 @@ struct Job {
     lead: u32,
     pos: usize,
     tail: u32,
+    /// When the key came up, if before the words ended.
+    released: Option<Instant>,
     down: Option<Instant>,
     talking: Option<Instant>,
     start: Option<Instant>,
@@ -201,6 +237,7 @@ fn feeder(
                     down: s.key.then_some(at),
                     say: s,
                     pos: 0,
+                    released: None,
                     talking: None,
                     start: None,
                     end: None,
@@ -221,6 +258,19 @@ fn feeder(
                     j.pos += chunk.len();
                     if j.pos >= j.say.pcm.len() {
                         j.end = Some(at + Duration::from_secs_f64(chunk.len() as f64 / 16_000.0));
+                    }
+                    let early = (j.say.early.as_secs_f64() * 16_000.0) as usize;
+                    if j.say.key
+                        && early > 0
+                        && j.released.is_none()
+                        && j.talking.is_some()
+                        && j.pos + early >= j.say.pcm.len()
+                    {
+                        // The key comes up; the words go on into the mic.
+                        let now = Instant::now();
+                        feed.talk(Talk::End { released_at: now });
+                        j.released = Some(now);
+                        j.tail = 0;
                     }
                 } else if j.tail > 0 {
                     j.tail -= 1;
@@ -243,7 +293,9 @@ fn feeder(
                 j.talking = Some(Instant::now());
             }
             if finished && let Some(j) = job.take() {
-                let released = if j.say.key {
+                let released = if j.released.is_some() {
+                    j.released
+                } else if j.say.key {
                     let now = Instant::now();
                     feed.talk(Talk::End { released_at: now });
                     Some(now)
@@ -266,6 +318,8 @@ fn feeder(
 /// Buddy, fed, with everything it does recorded.
 struct Rig {
     running: Option<talk::Running>,
+    /// Buddy's supervisor: a stop here is what the stop hotkey does.
+    supervisor: Arc<Supervisor>,
     feed: Feed,
     says: mpsc::UnboundedSender<Say>,
     played: Arc<Mutex<Timeline>>,
@@ -363,7 +417,7 @@ impl Rig {
             key,
             usage,
             transcripts,
-            Some(supervisor),
+            Some(supervisor.clone()),
             Ears::Fed,
             Some(watch),
         )?;
@@ -414,6 +468,7 @@ impl Rig {
         );
         Ok(Self {
             running: Some(running),
+            supervisor,
             feed,
             says,
             played,
@@ -434,10 +489,15 @@ impl Rig {
     }
 
     async fn say(&self, pcm: &Arc<Vec<i16>>, key: bool) -> Spoken {
+        self.say_with(pcm, key, Duration::ZERO).await
+    }
+
+    async fn say_with(&self, pcm: &Arc<Vec<i16>>, key: bool, early: Duration) -> Spoken {
         let (done, rx) = oneshot::channel();
         let _ = self.says.send(Say {
             pcm: pcm.clone(),
             key,
+            early,
             done,
         });
         let s = rx.await.expect("the feeder runs");
@@ -548,7 +608,12 @@ impl Rig {
 
     /// Asks with the talk key and waits for the answer's first sound.
     async fn ask(&mut self, q: &Question) -> Asked {
-        let said = self.say(&q.pcm, true).await;
+        self.ask_with(q, Duration::ZERO).await
+    }
+
+    /// Asks, letting go of the key `early` before the words end.
+    async fn ask_with(&mut self, q: &Question, early: Duration) -> Asked {
+        let said = self.say_with(&q.pcm, true, early).await;
         if let Some(d) = said.down {
             self.asked.lock().unwrap().push((d, q.text.clone()));
         }
@@ -772,21 +837,31 @@ pub fn live(
     let prep = || -> Result<_, String> {
         // Each request different, so Gemini never answers from an earlier
         // one: enough for every trial plus the ones skipped.
-        let stories: Vec<Question> = (0..(4 * n + 10))
+        let stories: Vec<Question> = (0..(6 * n + 10))
             .map(|i| Question::new(&story(i)))
             .collect::<Result<_, _>>()?;
         let plains: Vec<Question> = (0..plains_len())
             .map(|i| Question::new(&plain(i)))
             .collect::<Result<_, _>>()?;
         let stop = Arc::new(speech("Stop.")?);
+        let last_words: Vec<(Question, &str)> = LAST_WORDS
+            .iter()
+            .take(EARLY_TRIALS)
+            .map(|w| {
+                Ok((
+                    Question::new(&format!("Say back only this word: {w}."))?,
+                    *w,
+                ))
+            })
+            .collect::<Result<_, String>>()?;
         let remember =
             Question::new("Remember this code word for later: amber falcon. Just say okay.")?;
         let recall = Question::new(
             "What was the code word I asked you to remember? Answer with only the code word.",
         )?;
-        Ok((stories, plains, stop, remember, recall))
+        Ok((stories, plains, stop, remember, recall, last_words))
     };
-    let (stories, plains, stop_pcm, remember, recall) = match prep() {
+    let (stories, plains, stop_pcm, remember, recall, last_words) = match prep() {
         Ok(p) => p,
         Err(e) => {
             eprintln!("buddy: {e}");
@@ -1068,6 +1143,102 @@ pub fn live(
                 "pass": resumed && !lost && answered,
             }));
         }
+        // Stop mid-answer (the stop hotkey's path), then a new question,
+        // right away (Gemini still sending the stopped answer) or after a
+        // few seconds: Buddy silent at once, nothing of the stopped answer
+        // heard again, and the new question answered promptly.
+        println!("Stop, then ask: {n} stops mid-answer, each followed by a new question...");
+        let mut after_stop: Vec<Value> = Vec::new();
+        let mut tries = 0usize;
+        while after_stop.len() < n && tries < 3 * n {
+            tries += 1;
+            let a = rig.ask(&next_story()).await;
+            record_latency(&a);
+            let Some(first) = a.answer else {
+                skipped += 1;
+                continue;
+            };
+            if !rig.speaking_at(first + spread(tries, 800, 1500)).await {
+                skipped += 1;
+                continue;
+            }
+            let stop_at = Instant::now();
+            rig.mark(stop_at, "stop (hotkey path)");
+            rig.supervisor.stop(StopReason::Hotkey);
+            // Alternately: ask at once, or after the stopped answer would
+            // have had time to finish arriving.
+            let wait = if tries.is_multiple_of(2) { spread(tries, 200, 400) } else { spread(tries, 2500, 2000) };
+            tokio::time::sleep(wait).await;
+            let next = rig.ask(&next_story()).await;
+            // A whole story can run past 20 s from the key going down.
+            let turn = rig.turn_after(next.said.down.expect("keyed"), Duration::from_secs(45)).await;
+            let (valid, voice_end, came_back) = {
+                let p = rig.played.lock().unwrap();
+                let valid = p.first_sound(stop_at - near, stop_at, &rig.cues).is_some();
+                let voice_end = p.last_sound(stop_at - Duration::from_secs(1), (stop_at + Duration::from_millis(600)).min(next.said.down.expect("keyed")), &rig.cues);
+                // From just after the stop until the new question's key, nothing
+                // may sound: no part of the stopped answer coming back.
+                let came_back = p.first_sound(stop_at + Duration::from_millis(200), next.said.down.expect("keyed"), &rig.cues);
+                (valid, voice_end, came_back)
+            };
+            if !valid {
+                skipped += 1;
+                continue;
+            }
+            let silent = voice_end.map_or(0.0, |e| ms_between(stop_at, e).max(0.0));
+            let answer_ms = match (next.said.released, next.answer) {
+                (Some(r), Some(x)) => Some(ms_between(r, x)),
+                _ => None,
+            };
+            let answered = turn.as_ref().is_some_and(|t| t.outcome == Outcome::Answered);
+            let pass = silent <= ms(BARGE_IN_WITHIN)
+                && came_back.is_none()
+                && answered
+                && answer_ms.is_some_and(|m| m <= ms(AFTER_STOP_WITHIN));
+            // Not counted in the ordinary latency: reported on its own.
+            println!(
+                "  {:>2}: silent {silent:>4.0} ms after the stop; asked {:>4.0} ms later; answer began {} after the release{}{}",
+                after_stop.len() + 1,
+                ms(wait),
+                answer_ms.map_or("NEVER".into(), |m| format!("{m:.0} ms")),
+                if came_back.is_some() { "; THE STOPPED ANSWER CAME BACK" } else { "" },
+                if answered { "" } else { "; NOT ANSWERED" },
+            );
+            after_stop.push(json!({
+                "trial": after_stop.len() + 1, "silent_ms": silent, "asked_after_ms": ms(wait),
+                "answer_ms": answer_ms, "came_back": came_back.is_some(),
+                "outcome": turn.as_ref().map(|t| format!("{:?}", t.outcome)),
+                "notes": turn.as_ref().map(|t| t.notes.clone()).unwrap_or_default(),
+                "pass": pass,
+            }));
+            tokio::time::sleep(Duration::from_millis(300) + rig.pending()).await;
+        }
+        // The key let go while the last word still sounds, as people do:
+        // Gemini must still get the whole word.
+        println!("Early release: {} questions, the key let go {} ms before the last word ends...", last_words.len(), ms(RELEASE_EARLY));
+        let mut early: Vec<Value> = Vec::new();
+        for (q, word) in &last_words {
+            let a = rig.ask_with(q, RELEASE_EARLY).await;
+            let turn = rig.turn_after(a.said.down.expect("keyed"), Duration::from_secs(20)).await;
+            let (heard, said, tail) = turn
+                .as_ref()
+                .map(|t| (t.heard.to_lowercase(), t.said.to_lowercase(), t.tail_ms))
+                .unwrap_or_default();
+            let got_heard = heard.contains(word);
+            let got_said = said.contains(word);
+            println!(
+                "  {:>2}: {word}: {} in your words, {} in Buddy's; {}",
+                early.len() + 1,
+                if got_heard { "heard" } else { "MISSING" },
+                if got_said { "said" } else { "NOT said" },
+                tail.map_or("nothing sent after the release".into(), |t| format!("{t} ms sent after the release"))
+            );
+            early.push(json!({
+                "word": word, "heard": heard, "said": said, "tail_ms": tail,
+                "pass": got_heard && got_said,
+            }));
+            tokio::time::sleep(Duration::from_millis(500) + rig.pending()).await;
+        }
         println!("Memory: asking for the code word...");
         let a = rig.ask(&recall).await;
         record_latency(&a);
@@ -1174,7 +1345,7 @@ pub fn live(
         let stretches = rig.played.lock().unwrap().stretches;
         rig.finish().await;
         Ok::<_, String>(json!({
-            "wanted": {"barge_in": n, "stop": if stop_trials { n } else { 0 }, "cuts": n_cuts},
+            "wanted": {"barge_in": n, "stop": if stop_trials { n } else { 0 }, "cuts": n_cuts, "after_stop": n, "early_release": EARLY_TRIALS},
             "echo_gain": ECHO_GAIN,
             "skipped_trials": skipped,
             "talk_hold_ms": voice.talk_hold_ms,
@@ -1189,6 +1360,8 @@ pub fn live(
             "barge_in": barge,
             "stop": stops,
             "cuts": cuts,
+            "after_stop": after_stop,
+            "early_release": early,
             "memory": {"said": said, "kept": kept},
             "false_stops_at_s": false_stops,
             "stop_word_verdicts": verdict_counts,
@@ -1322,6 +1495,51 @@ fn report(r: &Value, part: &str) -> ExitCode {
                 } else {
                     "NOT kept"
                 }
+            ),
+        );
+        let after = rows("after_stop");
+        let ok = after.iter().filter(|b| b["pass"] == true).count();
+        let came_back = after.iter().filter(|b| b["came_back"] == true).count();
+        let silent = nums(&after, "silent_ms");
+        let answer = nums(&after, "answer_ms");
+        let (soon, later): (Vec<&Value>, Vec<&Value>) = after
+            .iter()
+            .partition(|b| b["asked_after_ms"].as_f64().unwrap_or(0.0) < 1000.0);
+        let med = |v: &[&Value]| {
+            let xs: Vec<f64> = v.iter().filter_map(|x| x["answer_ms"].as_f64()).collect();
+            quantile(&xs, 0.5).unwrap_or(f64::NAN)
+        };
+        line(
+            "stop, then ask",
+            ok == wanted("after_stop"),
+            format!(
+                "{ok}/{} silent within {} ms, nothing of the stopped answer back ({came_back} came back), next answer within {} ms of the release; silent median {:.0}, max {:.0}; answer began median {:.0}, max {:.0} (asked at once: median {:.0}, n={}; asked after 2.5 s or more: median {:.0}, n={})",
+                wanted("after_stop"),
+                ms(BARGE_IN_WITHIN),
+                ms(AFTER_STOP_WITHIN),
+                quantile(&silent, 0.5).unwrap_or(f64::NAN),
+                quantile(&silent, 1.0).unwrap_or(f64::NAN),
+                quantile(&answer, 0.5).unwrap_or(f64::NAN),
+                quantile(&answer, 1.0).unwrap_or(f64::NAN),
+                med(&soon),
+                soon.len(),
+                med(&later),
+                later.len(),
+            ),
+        );
+        let early = rows("early_release");
+        let ok = early.iter().filter(|b| b["pass"] == true).count();
+        let tails = nums(&early, "tail_ms");
+        line(
+            "early release",
+            ok == wanted("early_release"),
+            format!(
+                "{ok}/{} last words heard and said back with the key let go {} ms before the word ended; sent after the release: median {:.0} ms, max {:.0} (n={})",
+                wanted("early_release"),
+                ms(RELEASE_EARLY),
+                quantile(&tails, 0.5).unwrap_or(f64::NAN),
+                quantile(&tails, 1.0).unwrap_or(f64::NAN),
+                tails.len()
             ),
         );
         let heard = rows("heard");
