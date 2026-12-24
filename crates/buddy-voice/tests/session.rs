@@ -338,7 +338,34 @@ async fn a_refused_handle_starts_fresh_and_says_so() {
             resumed: false
         })
     );
+    // A fresh session at Google's end, given Buddy's record of the
+    // conversation: it still knows the word.
+    assert_eq!(word(&mut s).await, "olive");
+    s.close().await;
+}
+
+/// With carrying turned off, a refused handle means a fresh conversation
+/// that knows nothing of the old one.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_carrying_off_a_refused_handle_forgets() {
+    let fake = Fake::start().await;
+    let mut cfg = fake.config(Mode::Always);
+    cfg.carry_chars = 0;
+    let mut s = Session::start(cfg);
+    until(&mut s, Duration::from_secs(5), |e| {
+        matches!(e, Event::Connected { .. })
+    })
+    .await;
+    remember(&mut s, "olive").await;
+    fake.st().refuse_handles = true;
+    fake.send(Ctl::Drop);
+    let ev = until(&mut s, Duration::from_secs(5), |e| {
+        matches!(e, Event::Connected { .. })
+    })
+    .await;
+    assert!(ev.contains(&Event::ContextLost), "{ev:?}");
     assert_eq!(word(&mut s).await, "none", "a fresh conversation");
+    assert!(fake.st().histories.is_empty());
     s.close().await;
 }
 
@@ -979,5 +1006,173 @@ async fn a_held_turn_on_a_session_that_cannot_resume_is_asked_again_at_once() {
         ev.contains(&Event::Said("heard 16000 bytes".into())),
         "{ev:?}"
     );
+    s.close().await;
+}
+
+/// The words Gemini was given as history on its latest fresh connection.
+fn last_history(fake: &Fake) -> Vec<(String, String)> {
+    // The fake reads the history a moment after the session reports it.
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(h) = fake.st().histories.last() {
+            return h.2.clone();
+        }
+        if Instant::now() > until {
+            return Vec::new();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Google discards a quiet session and won't resume it: the fresh session
+/// is given the conversation so far from Buddy's own record, before
+/// anything else (Google's rule), so it still knows the word; a turn
+/// waiting for its answer is then asked again there and answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_google_cannot_resume_goes_on_in_a_fresh_session() {
+    let fake = Fake::start().await;
+    let mut cfg = fake.config(Mode::Always);
+    cfg.backoff = vec![Duration::from_millis(100)];
+    cfg.push_to_talk = true;
+    let mut s = Session::start(cfg);
+    until(&mut s, Duration::from_secs(5), |e| {
+        matches!(e, Event::Connected { .. })
+    })
+    .await;
+    assert!(
+        fake.st().histories.is_empty(),
+        "a first connection is given no history"
+    );
+    remember(&mut s, "plum").await;
+    // A turn whose answer hasn't come when Google drops the session.
+    fake.st().no_answers = true;
+    ptt_turn(&s, 25);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    {
+        let mut st = fake.st();
+        st.no_answers = false;
+        st.refuse_handles = true;
+    }
+    fake.send(Ctl::Drop);
+    let ev = until(&mut s, Duration::from_secs(5), |e| {
+        *e == Event::TurnComplete
+    })
+    .await;
+    let fresh = ev
+        .iter()
+        .position(|e| matches!(e, Event::Connected { resumed: false, .. }));
+    let carried = ev.iter().position(|e| *e == Event::Carried { turns: 2 });
+    assert!(ev.contains(&Event::ContextLost), "{ev:?}");
+    assert!(fresh.is_some() && carried == fresh.map(|f| f + 1), "{ev:?}");
+    assert!(
+        ev.contains(&Event::Said("heard 16000 bytes".into())),
+        "asked again: {ev:?}"
+    );
+    {
+        let st = fake.st();
+        assert_eq!(
+            st.history_out_of_order, 0,
+            "history before any realtime input"
+        );
+        let (_, asked, turns) = st.histories.last().cloned().unwrap();
+        assert!(asked, "setup asked for history (historyConfig)");
+        assert_eq!(
+            turns,
+            [
+                ("user".to_owned(), "remember plum".to_owned()),
+                ("model".to_owned(), "ok".to_owned())
+            ]
+        );
+    }
+    assert_eq!(word(&mut s).await, "plum");
+    s.close().await;
+}
+
+/// On demand: closed when quiet, and by the next question Google has
+/// discarded the session; the fresh one is given the conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn on_demand_a_discarded_session_goes_on_in_a_fresh_one() {
+    let fake = Fake::start().await;
+    let mut cfg = fake.config(Mode::OnDemand {
+        keep_open: Duration::from_millis(200),
+    });
+    cfg.backoff = vec![Duration::from_millis(100)];
+    let mut s = Session::start(cfg);
+    remember(&mut s, "fig").await;
+    until(&mut s, Duration::from_secs(5), |e| *e == Event::Closed).await;
+    fake.st().refuse_handles = true;
+    assert_eq!(word(&mut s).await, "fig");
+    assert_eq!(
+        last_history(&fake)[0],
+        ("user".to_owned(), "remember fig".to_owned())
+    );
+    assert_eq!(fake.st().history_out_of_order, 0);
+    s.close().await;
+}
+
+/// The record carried is capped: the oldest turns go first, and it starts
+/// with something the person said, as Gemini's history must.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_conversation_carried_is_capped_newest_first() {
+    let fake = Fake::start().await;
+    let mut cfg = fake.config(Mode::Always);
+    cfg.backoff = vec![Duration::from_millis(100)];
+    // "remember pear" + "ok" is 15 characters; each word check 14 (10 + 4).
+    // At 20, dropping the oldest whole turns leaves Buddy's "pear" first,
+    // which must go too: history starts with what the person said.
+    cfg.carry_chars = 20;
+    let mut s = Session::start(cfg);
+    until(&mut s, Duration::from_secs(5), |e| {
+        matches!(e, Event::Connected { .. })
+    })
+    .await;
+    remember(&mut s, "pear").await;
+    for _ in 0..3 {
+        assert_eq!(word(&mut s).await, "pear");
+    }
+    fake.st().refuse_handles = true;
+    fake.send(Ctl::Drop);
+    until(&mut s, Duration::from_secs(5), |e| {
+        matches!(e, Event::Carried { .. })
+    })
+    .await;
+    let h = last_history(&fake);
+    let chars: usize = h.iter().map(|(_, t)| t.len()).sum();
+    assert!(chars <= 20, "{h:?}");
+    assert_eq!(
+        h,
+        [
+            ("user".to_owned(), "what word?".to_owned()),
+            ("model".to_owned(), "pear".to_owned()),
+        ],
+        "the newest turns, from what the person said"
+    );
+    s.close().await;
+}
+
+/// A resumed session already has the conversation: it is not given it
+/// again (it would hear everything twice).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_session_is_not_given_the_conversation_again() {
+    let fake = Fake::start().await;
+    let mut cfg = fake.config(Mode::Always);
+    cfg.backoff = vec![Duration::from_millis(100)];
+    let mut s = Session::start(cfg);
+    until(&mut s, Duration::from_secs(5), |e| {
+        matches!(e, Event::Connected { .. })
+    })
+    .await;
+    remember(&mut s, "kiwi").await;
+    fake.send(Ctl::Drop);
+    let ev = until(&mut s, Duration::from_secs(5), |e| {
+        matches!(e, Event::Connected { resumed: true, .. })
+    })
+    .await;
+    assert!(
+        !ev.iter().any(|e| matches!(e, Event::Carried { .. })),
+        "{ev:?}"
+    );
+    assert_eq!(word(&mut s).await, "kiwi");
+    assert!(fake.st().histories.is_empty(), "{:?}", fake.st().histories);
     s.close().await;
 }

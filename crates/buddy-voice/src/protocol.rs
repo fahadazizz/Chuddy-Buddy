@@ -21,7 +21,25 @@ pub enum ClientMessage {
     /// The first message of every connection, and only the first.
     Setup(Setup),
     RealtimeInput(RealtimeInput),
+    /// Turns appended to the conversation in order (history, context).
+    ClientContent(ClientContent),
     ToolResponse(ToolResponse),
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientContent {
+    pub turns: Vec<Content>,
+    /// True: Gemini answers now; false: it waits for more.
+    pub turn_complete: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryConfig {
+    /// After setup, Gemini takes `clientContent` as history (no answer)
+    /// until one has `turnComplete`; realtime input only after that.
+    pub initial_history_in_client_content: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -40,22 +58,44 @@ pub struct Setup {
     pub session_resumption: SessionResumption,
     /// Always on: without it an audio session ends after 15 minutes.
     pub context_window_compression: ContextWindowCompression,
-    pub input_audio_transcription: Empty,
-    pub output_audio_transcription: Empty,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_config: Option<HistoryConfig>,
+    pub input_audio_transcription: TranscriptionConfig,
+    pub output_audio_transcription: TranscriptionConfig,
+}
+
+/// How a side of the conversation is transcribed.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptionConfig {
+    /// The languages in the audio (BCP-47). Empty: Google guesses, and
+    /// guessed wrong (measured: an English answer written in Hindi script).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub language_codes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationConfig {
     pub response_modalities: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speech_config: Option<SpeechConfig>,
 }
 
 impl Default for GenerationConfig {
     fn default() -> Self {
         Self {
             response_modalities: vec!["AUDIO".into()],
+            speech_config: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeechConfig {
+    /// The locale the voice speaks in (BCP-47), e.g. "en-US".
+    pub language_code: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -179,6 +219,17 @@ impl ClientMessage {
                     "realtime input".into()
                 }
             }
+            Self::ClientContent(c) => format!(
+                "client content: {} turns, {} chars (turn complete {})",
+                c.turns.len(),
+                c.turns
+                    .iter()
+                    .flat_map(|t| &t.parts)
+                    .filter_map(|p| p.text.as_ref())
+                    .map(|t| t.chars().count())
+                    .sum::<usize>(),
+                c.turn_complete
+            ),
             Self::ToolResponse(t) => format!("tool response x{}", t.function_responses.len()),
         }
     }
@@ -188,6 +239,9 @@ impl ClientMessage {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Content {
+    /// "user" or "model" in conversation turns; none in instructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     #[serde(default)]
     pub parts: Vec<Part>,
 }
@@ -195,10 +249,19 @@ pub struct Content {
 impl Content {
     pub fn text(t: impl Into<String>) -> Self {
         Self {
+            role: None,
             parts: vec![Part {
                 text: Some(t.into()),
                 inline_data: None,
             }],
+        }
+    }
+
+    /// A conversation turn: `role` is "user" or "model".
+    pub fn turn(role: &str, t: impl Into<String>) -> Self {
+        Self {
+            role: Some(role.into()),
+            ..Self::text(t)
         }
     }
 }
@@ -440,6 +503,13 @@ mod tests {
         assert!(s["setup"]["contextWindowCompression"]["slidingWindow"].is_object());
         assert!(s["setup"]["outputAudioTranscription"].is_object());
         assert!(s["setup"].get("tools").is_none());
+        // Nothing pinned: Gemini picks (the probes leave it so).
+        assert!(s["setup"]["generationConfig"].get("speechConfig").is_none());
+        assert!(
+            s["setup"]["inputAudioTranscription"]
+                .get("languageCodes")
+                .is_none()
+        );
 
         assert_eq!(
             json(&ClientMessage::text("hi"))["realtimeInput"]["text"],

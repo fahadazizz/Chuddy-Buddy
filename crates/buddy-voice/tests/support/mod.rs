@@ -98,6 +98,12 @@ pub struct State {
     /// A new turn doesn't cancel an answer that hasn't begun: it is spoken
     /// anyway, as seen on real Gemini when the person asked again quickly.
     pub late_answers: bool,
+    /// History given at the start of a connection: its session, whether
+    /// setup asked for it (`historyConfig`), and its turns (role, text).
+    pub histories: Vec<(u32, bool, Turns)>,
+    /// Realtime input that came before the history ended (Google's rule:
+    /// none until the history's `turnComplete`); the connection is closed.
+    pub history_out_of_order: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -156,6 +162,9 @@ impl Fake {
     }
 }
 
+/// Conversation turns as (role, text).
+pub type Turns = Vec<(String, String)>;
+
 pub fn new_handle(st: &mut State, session: u32) -> String {
     st.handles += 1;
     let h = format!("h{}", st.handles);
@@ -201,6 +210,7 @@ pub async fn serve(
     let handle = setup["setup"]["sessionResumption"]["handle"]
         .as_str()
         .map(str::to_owned);
+    let asks_history = setup["setup"]["historyConfig"]["initialHistoryInClientContent"] == true;
     let key_ok = uri.lock().unwrap().ends_with(&format!("key={KEY}"));
     let accepted: Result<(u32, u32, String), &str> = (|| {
         let mut s = st.lock().unwrap();
@@ -286,6 +296,8 @@ pub async fn serve(
     let mut cancel_at: Option<(Instant, String)> = None;
     // Whether the answer being spoken has sent any audio yet.
     let mut begun = speaking.is_some();
+    // Until the history's turnComplete, only history may come.
+    let mut history_open = asks_history;
     loop {
         let idle = st.lock().unwrap().idle_close;
         let mut wake = idle.map(|d| last_input + d);
@@ -313,6 +325,34 @@ pub async fn serve(
                 };
                 last_input = Instant::now();
                 let v: Value = serde_json::from_str(&t).unwrap();
+                if let Some(turns) = v["clientContent"]["turns"].as_array() {
+                    let got: Vec<(String, String)> = turns
+                        .iter()
+                        .map(|t| {
+                            let text: String = t["parts"]
+                                .as_array()
+                                .map(|ps| ps.iter().filter_map(|p| p["text"].as_str()).collect())
+                                .unwrap_or_default();
+                            (t["role"].as_str().unwrap_or_default().to_owned(), text)
+                        })
+                        .collect();
+                    let mut s = st.lock().unwrap();
+                    for (role, text) in &got {
+                        if role == "user" && let Some(w) = text.strip_prefix("remember ") {
+                            s.words.insert(session, w.to_owned());
+                        }
+                    }
+                    s.histories.push((session, asks_history, got));
+                    if v["clientContent"]["turnComplete"] == true {
+                        history_open = false;
+                    }
+                    continue;
+                }
+                if history_open && v.get("realtimeInput").is_some() {
+                    st.lock().unwrap().history_out_of_order += 1;
+                    let _ = ws.send(close(1007, "realtime input before the history ended")).await;
+                    break;
+                }
                 if let Some(rs) = v["toolResponse"]["functionResponses"].as_array() {
                     let silent_ok = {
                         let mut s = st.lock().unwrap();

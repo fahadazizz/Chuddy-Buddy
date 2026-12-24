@@ -34,6 +34,11 @@ enabled = true
 # tier; gemini-live-1 allows 20 connections a day there. `buddy voice probe`
 # checks that the model answers.
 model = "gemini-4-live"
+# The language Buddy speaks and hears, as a locale such as "en-US", "en-GB"
+# or "ur-PK". Pinned for every session: without it a fresh session picked
+# its own (measured: one answered in Hindi script after Google dropped the
+# session it had been using).
+language = "en-US"
 # "on_demand": connect when you start talking, close after `keep_open_seconds`
 # of quiet; the next connection resumes the conversation. "always": stay
 # connected (faster first answer; uses the connection while idle).
@@ -86,6 +91,9 @@ pub struct Voice {
     /// A Gemini Live model ID, without the "models/" prefix.
     #[serde(deserialize_with = "model_id")]
     pub model: String,
+    /// The locale Buddy speaks in (BCP-47, e.g. "en-US").
+    #[serde(deserialize_with = "locale")]
+    pub language: String,
     pub connection: Connection,
     /// `on_demand` only: quiet seconds before closing, 10–600.
     #[serde(deserialize_with = "keep_open")]
@@ -170,6 +178,7 @@ impl Default for Voice {
         Self {
             enabled: true,
             model: "gemini-4-live".into(),
+            language: "en-US".into(),
             connection: Connection::OnDemand,
             keep_open_seconds: 90,
             talk_key: TalkKey::RightCtrl,
@@ -190,6 +199,29 @@ fn keep_open<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     } else {
         Err(D::Error::custom(format!(
             "keep_open_seconds = {s}: use 10 to 600"
+        )))
+    }
+}
+
+fn locale<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    use serde::de::Error;
+    let l = String::deserialize(d)?;
+    // A language (2-3 letters), then a region (2 letters or 3 digits).
+    let mut parts = l.split('-');
+    let lang = parts.next().unwrap_or_default();
+    let region = parts.next();
+    let ok = (2..=3).contains(&lang.len())
+        && lang.chars().all(|c| c.is_ascii_lowercase())
+        && region.is_some_and(|r| {
+            (r.len() == 2 && r.chars().all(|c| c.is_ascii_uppercase()))
+                || (r.len() == 3 && r.chars().all(|c| c.is_ascii_digit()))
+        })
+        && parts.next().is_none();
+    if ok {
+        Ok(l)
+    } else {
+        Err(D::Error::custom(format!(
+            "language = {l:?}: use a locale such as \"en-US\", \"en-GB\" or \"ur-PK\""
         )))
     }
 }
@@ -378,6 +410,14 @@ mod tests {
     }
 
     #[test]
+    fn takes_locales() {
+        for (text, want) in [("en-GB", "en-GB"), ("ur-PK", "ur-PK"), ("es-419", "es-419")] {
+            let c = parse(&format!("[voice]\nlanguage = \"{text}\"\n")).unwrap();
+            assert_eq!(c.voice.language, want);
+        }
+    }
+
+    #[test]
     fn rejects_typos_and_bad_values() {
         for bad in [
             "[hotkeys]\nstpo = \"Pause\"\n",
@@ -393,6 +433,10 @@ mod tests {
             "[voice]\ntalk_key = \"fn\"\n",
             "[voice]\ntalk_hold_ms = 100\n",
             "[voice]\nmic_processing = \"loud\"\n",
+            "[voice]\nlanguage = \"english\"\n",
+            "[voice]\nlanguage = \"en\"\n",
+            "[voice]\nlanguage = \"en-us\"\n",
+            "[voice]\nlanguage = \"en-US-x\"\n",
             "not toml at all = = =",
         ] {
             let err = parse(bad).unwrap_err();

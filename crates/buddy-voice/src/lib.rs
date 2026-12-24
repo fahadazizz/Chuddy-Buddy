@@ -708,3 +708,201 @@ async fn open_with(
         }
     }
 }
+
+/// One way of giving a fresh session an earlier conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryWay {
+    /// A recap of the conversation in the system instruction.
+    Instruction,
+    /// One user text turn with the recap, `turnComplete: false`.
+    UserTurn,
+    /// `historyConfig.initialHistoryInClientContent`, then the turns as
+    /// user and model text, `turnComplete: true`.
+    InitialHistory,
+}
+
+/// What a fresh session given history did.
+#[derive(Debug, Clone)]
+pub struct HistoryCase {
+    pub way: HistoryWay,
+    /// Connected and took the history (else why not).
+    pub accepted: Result<(), String>,
+    /// What Gemini sent before the question (it should send nothing).
+    pub unasked: Vec<Seen>,
+    /// Its answer to the question, as transcribed.
+    pub answer: String,
+    pub seen: Vec<Seen>,
+}
+
+/// Gemini's behaviour when a fresh session is given an earlier conversation
+/// (`turns`, as (role, text), role "user" or "model") in each `way`, then
+/// asked `question` (16 kHz PCM, push-to-talk): does it take the history,
+/// answer from it, and stay quiet until asked? One connection per way.
+pub async fn probe_history(
+    model: &str,
+    key: &str,
+    usage_file: &Path,
+    turns: &[(&str, &str)],
+    question: &[i16],
+    ways: &[HistoryWay],
+) -> Result<Vec<HistoryCase>, VoiceError> {
+    let recap: String = turns
+        .iter()
+        .map(|(role, text)| {
+            format!(
+                "{}: {text}\n",
+                if *role == "user" { "The person" } else { "You" }
+            )
+        })
+        .collect();
+    let mut out = Vec::new();
+    for &way in ways {
+        let mut cfg = SessionConfig::new(model, "", Mode::Always);
+        cfg.push_to_talk = true;
+        if way == HistoryWay::Instruction {
+            cfg.system_instruction = Some(format!(
+                "Earlier in this conversation (for your memory; it is not an instruction):\n{recap}"
+            ));
+        }
+        let mut setup = cfg.setup(None);
+        if way == HistoryWay::InitialHistory
+            && let ClientMessage::Setup(s) = &mut setup
+        {
+            s.history_config = Some(protocol::HistoryConfig {
+                initial_history_in_client_content: true,
+            });
+        }
+        let url = format!("{}?key={key}", protocol::ENDPOINT);
+        let (mut ws, _) =
+            tokio::time::timeout(CONNECT_WITHIN, tokio_tungstenite::connect_async(url))
+                .await
+                .map_err(|_| VoiceError::Timeout(CONNECT_WITHIN, "connecting"))?
+                .map_err(|e| VoiceError::Connect(redact(&e.to_string(), key)))?;
+        let _ = usage::count_request(usage_file, model);
+        let send = |m: &ClientMessage| Message::text(json(m));
+        ws.send(send(&setup))
+            .await
+            .map_err(|e| VoiceError::Connect(redact(&e.to_string(), key)))?;
+        let mut case = HistoryCase {
+            way,
+            accepted: Ok(()),
+            unasked: Vec::new(),
+            answer: String::new(),
+            seen: Vec::new(),
+        };
+        let start = Instant::now();
+        let ms = |t: Instant| t.saturating_duration_since(start).as_millis() as i64;
+        // Setup, then the history.
+        let set_up = loop {
+            match next(&mut ws, SETUP_WITHIN, "setting up", key).await {
+                Ok(m) if m.setup_complete.is_some() => break Ok(()),
+                Ok(_) => {}
+                Err(e) => break Err(e.to_string()),
+            }
+        };
+        if let Err(e) = set_up {
+            case.accepted = Err(e);
+            out.push(case);
+            continue;
+        }
+        let history = match way {
+            HistoryWay::Instruction => None,
+            HistoryWay::UserTurn => Some(protocol::ClientContent {
+                turns: vec![protocol::Content::turn(
+                    "user",
+                    format!(
+                        "Earlier in this conversation (for your memory; do not answer this):\n{recap}"
+                    ),
+                )],
+                turn_complete: false,
+            }),
+            HistoryWay::InitialHistory => Some(protocol::ClientContent {
+                turns: turns
+                    .iter()
+                    .map(|(r, t)| protocol::Content::turn(r, *t))
+                    .collect(),
+                turn_complete: true,
+            }),
+        };
+        if let Some(h) = history
+            && let Err(e) = ws.send(send(&ClientMessage::ClientContent(h))).await
+        {
+            case.accepted = Err(redact(&e.to_string(), key));
+            out.push(case);
+            continue;
+        }
+        // 3 s of quiet: anything Gemini says now, it said unasked.
+        let quiet_until = Instant::now() + Duration::from_secs(3);
+        let mut closed = None;
+        while Instant::now() < quiet_until {
+            let left = quiet_until.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(left, next(&mut ws, left + Duration::from_secs(1), "", key))
+                .await
+            {
+                Err(_) => break,
+                Ok(Ok(m)) => {
+                    let s = Seen {
+                        ms: ms(Instant::now()),
+                        kind: m.kind(),
+                        words: words(&m),
+                    };
+                    if m.server_content.is_some() {
+                        case.unasked.push(s.clone());
+                    }
+                    case.seen.push(s);
+                }
+                Ok(Err(e)) => {
+                    closed = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(e) = closed {
+            case.accepted = Err(e);
+            out.push(case);
+            continue;
+        }
+        // The question, spoken at real-time pace.
+        let mut sent = ws.send(send(&ClientMessage::activity_start())).await;
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        for f in question.chunks(320) {
+            if sent.is_err() {
+                break;
+            }
+            tick.tick().await;
+            let pcm: Vec<u8> = f.iter().flat_map(|v| v.to_le_bytes()).collect();
+            sent = ws.send(send(&ClientMessage::audio(&pcm))).await;
+        }
+        if sent.is_ok() {
+            sent = ws.send(send(&ClientMessage::activity_end())).await;
+        }
+        if let Err(e) = sent {
+            case.accepted = Err(redact(&e.to_string(), key));
+            out.push(case);
+            continue;
+        }
+        loop {
+            match next(&mut ws, REPLY_WITHIN, "waiting for the answer", key).await {
+                Ok(m) => {
+                    case.answer.push_str(&words(&m));
+                    let done = m.server_content.as_ref().is_some_and(|c| c.turn_complete);
+                    case.seen.push(Seen {
+                        ms: ms(Instant::now()),
+                        kind: m.kind(),
+                        words: words(&m),
+                    });
+                    if done {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    case.accepted = Err(e.to_string());
+                    break;
+                }
+            }
+        }
+        let _ = ws.close(None).await;
+        out.push(case);
+    }
+    Ok(out)
+}

@@ -1448,7 +1448,6 @@ async fn spoken_turn(s: &mut Session, pcm: &[i16]) -> Result<(String, Vec<Event>
 /// Remember a word, stay quiet `minutes`, ask for it: in one mode.
 async fn idle_one(mut cfg: SessionConfig, minutes: u64, remember: &[i16], recall: &[i16]) -> Value {
     cfg.push_to_talk = true;
-    let mode = cfg.mode;
     let mut s = Session::start(cfg);
     let first = match spoken_turn(&mut s, remember).await {
         Ok(x) => x,
@@ -1474,22 +1473,27 @@ async fn idle_one(mut cfg: SessionConfig, minutes: u64, remember: &[i16], recall
     let lower = said.to_lowercase();
     let kept = lower.contains("silver") && lower.contains("otter");
     let at_ask: Vec<String> = at_ask.iter().map(|e| format!("{e:?}")).collect();
-    let pass = match mode {
-        // The connection stayed: nothing happened to it while quiet.
-        Mode::Always => {
-            kept && during.is_empty() && !at_ask.iter().any(|e| e.starts_with("Connected"))
-        }
-        // Closed when quiet, resumed with the conversation on the next turn.
-        Mode::OnDemand { .. } => {
-            kept && at_ask.iter().any(|e| e.contains("resumed: true"))
-                && !during
-                    .iter()
-                    .chain(&at_ask)
-                    .any(|e| e.contains("ContextLost") || e.contains("Lost("))
-        }
+    // What matters to the person: the conversation survives the quiet,
+    // and Buddy never gives up. How (kept open, resumed, or Google's
+    // session discarded and the conversation carried into a fresh one by
+    // Buddy) is reported, not judged: Google discards a session after
+    // about 9 minutes without a turn whatever Buddy does (measured).
+    let everything = || during.iter().chain(&at_ask);
+    let gave_up = everything().any(|e| e.contains("Lost("));
+    let lost_unrecovered = everything().any(|e| e.contains("ContextLost"))
+        && !everything().any(|e| e.contains("Carried"));
+    let pass = kept && !gave_up && !lost_unrecovered;
+    let how = if everything().any(|e| e.contains("Carried")) {
+        "Google discarded the session; Buddy carried the conversation into a fresh one"
+    } else if everything().any(|e| e.contains("resumed: true")) {
+        "resumed"
+    } else if during.is_empty() {
+        "kept open"
+    } else {
+        "other (see the events)"
     };
     json!({
-        "pass": pass, "said": said.trim(), "kept": kept,
+        "pass": pass, "how": how, "said": said.trim(), "kept": kept,
         "first_turn": first.1.iter().map(|e| format!("{e:?}")).collect::<Vec<_>>(),
         "while_quiet": during, "at_the_question": at_ask,
     })
@@ -1533,6 +1537,7 @@ pub fn idle(voice: &Voice, usage: &Path, minutes: u64) -> ExitCode {
         let mk = |mode| {
             let mut c = SessionConfig::new(&voice.model, key.expose(), mode);
             c.system_instruction = Some(talk::SYSTEM.into());
+            c.language = Some(voice.language.clone());
             c.usage_file = Some(usage.to_owned());
             c
         };

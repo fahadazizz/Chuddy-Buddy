@@ -421,6 +421,7 @@ pub fn start(
     };
     let mut cfg = SessionConfig::new(&voice.model, key, mode);
     cfg.system_instruction = Some(SYSTEM.into());
+    cfg.language = Some(voice.language.clone());
     cfg.push_to_talk = true;
     cfg.tools = tools.declarations();
     cfg.usage_file = Some(usage_file.to_owned());
@@ -494,6 +495,9 @@ pub fn start(
                     println!("  (reconnecting, attempt {attempt}: {why})");
                 }
                 Note::ContextLost => println!("  (Gemini lost the conversation; starting fresh)"),
+                Note::Carried(turns) => {
+                    println!("  (gave the fresh conversation the last {turns} turns from Buddy's own record)");
+                }
                 Note::Lost(why) => println!("  (can't reach Gemini: {why})"),
                 Note::Tool(t) => {
                     if let Some(tr) = &tr {

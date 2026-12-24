@@ -350,6 +350,9 @@ pub enum Note {
         why: String,
     },
     ContextLost,
+    /// The fresh session was given this many turns of the conversation so
+    /// far from Buddy's own record, so it goes on remembering.
+    Carried(usize),
     /// Gemini can't be reached; the next turn tries again.
     Lost(String),
     /// A tool call ended (see [`ToolRecord::ended`]).
@@ -843,6 +846,7 @@ pub async fn run<O: Out + ?Sized>(
                     }
                     Event::Closed => online = false,
                     Event::ContextLost => note(Note::ContextLost),
+                    Event::Carried { turns } => note(Note::Carried(turns)),
                     Event::Lost(why) => {
                         online = false;
                         tell_at = None;

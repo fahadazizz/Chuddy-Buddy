@@ -26,8 +26,9 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::protocol::{
-    ActivityDetection, ClientMessage, Content, FunctionCall, FunctionResponse, RealtimeInputConfig,
-    ServerMessage, SessionResumption, Setup, ToolResponse,
+    ActivityDetection, ClientContent, ClientMessage, Content, FunctionCall, FunctionResponse,
+    GenerationConfig, HistoryConfig, RealtimeInputConfig, ServerMessage, SessionResumption, Setup,
+    SpeechConfig, ToolResponse, TranscriptionConfig,
 };
 use crate::{VoiceError, redact, usage};
 
@@ -47,6 +48,8 @@ pub struct SessionConfig {
     pub key: String,
     pub mode: Mode,
     pub system_instruction: Option<String>,
+    /// The locale Gemini speaks in (BCP-47); `None` leaves it to Gemini.
+    pub language: Option<String>,
     /// Tool declarations, as Gemini takes them.
     pub tools: Vec<serde_json::Value>,
     /// Buddy marks speech itself (activityStart/End) instead of the server's VAD.
@@ -67,6 +70,11 @@ pub struct SessionConfig {
     /// turn Gemini already holds before the turn is sent again (measured:
     /// Gemini goes on with its answer within 0.4 s of the new connection).
     pub replay_after: Duration,
+    /// When Google can't resume the session (it discards one after about 9
+    /// minutes without a turn, measured), the fresh session is given the
+    /// conversation so far from Buddy's own record, newest turns first, up
+    /// to this many characters (about 4 to a token); 0 to not carry it.
+    pub carry_chars: usize,
     /// Where connections are counted per day; `None` to not count.
     pub usage_file: Option<PathBuf>,
 }
@@ -93,6 +101,7 @@ impl SessionConfig {
             key: key.into(),
             mode,
             system_instruction: None,
+            language: None,
             tools: Vec::new(),
             push_to_talk: true,
             keepalive_after: Duration::from_secs(60),
@@ -103,6 +112,7 @@ impl SessionConfig {
             setup_within: Duration::from_secs(15),
             stale_audio: Duration::from_millis(500),
             replay_after: Duration::from_millis(2500),
+            carry_chars: 8000,
             usage_file: None,
         }
     }
@@ -110,12 +120,25 @@ impl SessionConfig {
     pub(crate) fn setup(&self, handle: Option<String>) -> ClientMessage {
         ClientMessage::Setup(Setup {
             model: format!("models/{}", self.model),
+            generation_config: GenerationConfig {
+                speech_config: self
+                    .language
+                    .clone()
+                    .map(|language_code| SpeechConfig { language_code }),
+                ..Default::default()
+            },
             system_instruction: self.system_instruction.clone().map(Content::text),
             tools: self.tools.clone(),
             realtime_input_config: self.push_to_talk.then_some(RealtimeInputConfig {
                 automatic_activity_detection: Some(ActivityDetection { disabled: true }),
             }),
             session_resumption: SessionResumption { handle },
+            input_audio_transcription: TranscriptionConfig {
+                language_codes: self.language.iter().cloned().collect(),
+            },
+            output_audio_transcription: TranscriptionConfig {
+                language_codes: self.language.iter().cloned().collect(),
+            },
             ..Default::default()
         })
     }
@@ -159,6 +182,11 @@ pub enum Event {
     },
     /// The server would not resume; a fresh conversation started.
     ContextLost,
+    /// The fresh session was given this many turns of the conversation so
+    /// far, from Buddy's own record.
+    Carried {
+        turns: usize,
+    },
     /// `OnDemand` closed the connection after a quiet spell.
     Closed,
     /// Microphone audio not sent because it was too old.
@@ -328,6 +356,14 @@ struct Manager {
     /// Tool calls Gemini made and hasn't had answered: while any is open,
     /// Gemini's silence is a wait, not a lost turn.
     calls_open: std::collections::HashSet<String>,
+    /// Buddy's own record of the conversation: finished turns, oldest
+    /// first, as Gemini transcribed them ("user" and "model" turns).
+    record: std::collections::VecDeque<Content>,
+    /// The turn being had: what the person said and what Buddy said.
+    said_by_person: String,
+    said_by_buddy: String,
+    /// Turns given to the latest fresh connection, told once it is up.
+    carried: usize,
     /// Given up on reaching the server (and when), until a connection
     /// works again. Meanwhile only something new tries again (see
     /// [`Manager::tries_again`]), so what was queued behind the lost input
@@ -361,6 +397,10 @@ impl Manager {
             go_away_by: None,
             replay_by: None,
             calls_open: std::collections::HashSet::new(),
+            record: std::collections::VecDeque::new(),
+            said_by_person: String::new(),
+            said_by_buddy: String::new(),
+            carried: 0,
             gave_up: None,
             dropped_while_lost: 0,
             closing,
@@ -368,10 +408,15 @@ impl Manager {
     }
 
     fn emit(&mut self, e: Event) {
+        let mut carried = None;
         if let Event::Connected { resumed, .. } = e {
             self.last_resumed = resumed;
+            carried = Some(std::mem::take(&mut self.carried)).filter(|n| *n > 0 && !resumed);
         }
         let _ = self.events.send(e);
+        if let Some(turns) = carried {
+            let _ = self.events.send(Event::Carried { turns });
+        }
     }
 
     async fn run(mut self, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
@@ -444,6 +489,11 @@ impl Manager {
                 ClientMessage::audio(&pcm)
             }
             Cmd::Send(m) => {
+                if let ClientMessage::RealtimeInput(r) = &m
+                    && let Some(t) = &r.text
+                {
+                    self.said_by_person.push_str(t);
+                }
                 if let ClientMessage::ToolResponse(r) = &m {
                     for f in &r.function_responses {
                         self.calls_open.remove(&f.id);
@@ -646,6 +696,40 @@ impl Manager {
         }
     }
 
+    /// Adds the turn just had to Buddy's record, keeping it within
+    /// `carry_chars`: oldest turns go first, and it always starts with
+    /// something the person said (Gemini's history must).
+    fn keep_turn(&mut self) {
+        for (role, text) in [
+            ("user", std::mem::take(&mut self.said_by_person)),
+            ("model", std::mem::take(&mut self.said_by_buddy)),
+        ] {
+            let text = text.trim();
+            if !text.is_empty() {
+                self.record.push_back(Content::turn(role, text));
+            }
+        }
+        let size = |c: &Content| {
+            c.parts
+                .iter()
+                .filter_map(|p| p.text.as_ref())
+                .map(String::len)
+                .sum::<usize>()
+        };
+        let mut total: usize = self.record.iter().map(size).sum();
+        while total > self.cfg.carry_chars
+            || self
+                .record
+                .front()
+                .is_some_and(|c| c.role.as_deref() != Some("user"))
+        {
+            let Some(c) = self.record.pop_front() else {
+                break;
+            };
+            total -= size(&c);
+        }
+    }
+
     /// Whether the turn under way is one Gemini holds.
     fn held(&self) -> bool {
         self.turn.as_ref().is_some_and(|t| t.held)
@@ -704,6 +788,7 @@ impl Manager {
         if let Some(c) = m.server_content {
             self.last_activity = Instant::now();
             if let Some(t) = c.input_transcription.and_then(|t| t.text) {
+                self.said_by_person.push_str(&t);
                 self.emit(Event::Heard(t));
             }
             if let Some(turn) = c.model_turn {
@@ -715,14 +800,17 @@ impl Manager {
                 }
             }
             if let Some(t) = c.output_transcription.and_then(|t| t.text) {
+                self.said_by_buddy.push_str(&t);
                 self.emit(Event::Said(t));
             }
             if c.interrupted {
                 self.in_turn = false;
+                self.keep_turn();
                 self.emit(Event::Interrupted);
             }
             if c.turn_complete {
                 self.in_turn = false;
+                self.keep_turn();
                 // Answered: the turn needn't be kept any more.
                 if self.turn.as_ref().is_some_and(|t| t.ended) {
                     self.turn = None;
@@ -973,7 +1061,22 @@ impl Manager {
         {
             tracing::warn!("could not record today's request count: {e}");
         }
-        let setup = serde_json::to_string(&self.cfg.setup(self.handle.clone()))
+        // A fresh session (no handle) after a conversation is given that
+        // conversation, as history Gemini takes before anything else.
+        let history: Vec<Content> = if self.handle.is_none() {
+            self.record.iter().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let mut setup = self.cfg.setup(self.handle.clone());
+        if !history.is_empty()
+            && let ClientMessage::Setup(s) = &mut setup
+        {
+            s.history_config = Some(HistoryConfig {
+                initial_history_in_client_content: true,
+            });
+        }
+        let setup = serde_json::to_string(&setup)
             .map_err(|e| ConnectFail::Refused(VoiceError::Protocol(e.to_string())))?;
         ws.send(Message::text(setup))
             .await
@@ -1018,6 +1121,25 @@ impl Manager {
                     }));
                 }
             }
+        }
+        self.carried = 0;
+        if !history.is_empty() {
+            let turns = history.len();
+            let msg = ClientMessage::ClientContent(ClientContent {
+                turns: history,
+                turn_complete: true,
+            });
+            let text = serde_json::to_string(&msg)
+                .map_err(|e| ConnectFail::Refused(VoiceError::Protocol(e.to_string())))?;
+            ws.send(Message::text(text)).await.map_err(|e| {
+                ConnectFail::Network(VoiceError::Connect(redact(&e.to_string(), &key)))
+            })?;
+            tracing::info!(
+                connection = id,
+                turns,
+                "gave the fresh session the conversation so far"
+            );
+            self.carried = turns;
         }
         tracing::info!(
             connection = id,
@@ -1099,5 +1221,31 @@ async fn sleep_until(at: Option<Instant>) {
     match at {
         Some(t) => tokio::time::sleep_until(t.into()).await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The language is pinned for the voice and both transcripts.
+    #[test]
+    fn the_language_is_pinned_everywhere() {
+        let mut cfg = SessionConfig::new("gemini-4-live", "k", Mode::Always);
+        cfg.language = Some("en-GB".into());
+        let s = serde_json::to_value(cfg.setup(None)).unwrap();
+        let s = &s["setup"];
+        assert_eq!(
+            s["generationConfig"]["speechConfig"]["languageCode"],
+            "en-GB"
+        );
+        assert_eq!(
+            s["inputAudioTranscription"]["languageCodes"],
+            serde_json::json!(["en-GB"])
+        );
+        assert_eq!(
+            s["outputAudioTranscription"]["languageCodes"],
+            serde_json::json!(["en-GB"])
+        );
     }
 }

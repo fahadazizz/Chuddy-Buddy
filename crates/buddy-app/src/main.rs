@@ -177,6 +177,9 @@ enum VoiceAction {
     /// resumed: a spoken question cut at three points, nothing re-sent
     /// (6 connections).
     ProbeResume,
+    /// How a fresh session takes an earlier conversation: three ways of
+    /// giving it, each asked a code word from it (3 connections).
+    ProbeHistory,
     /// M3's acceptance runs on real Gemini and this PC's speaker, without a
     /// person: Buddy's microphone is fed with spoken questions, room noise
     /// and its own voice; what it plays is timed on Windows' loopback.
@@ -325,6 +328,7 @@ fn main() -> ExitCode {
                         voice::probe(&voice.model, &usage, play, non_blocking)
                     }
                     VoiceAction::ProbeResume => voice::probe_resume(&voice.model, &usage),
+                    VoiceAction::ProbeHistory => voice::probe_history(&voice.model, &usage),
                     VoiceAction::Accept { run } => {
                         // Never beside a Buddy in use: both would play, and
                         // a real one would hear the run.

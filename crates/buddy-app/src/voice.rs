@@ -1127,3 +1127,96 @@ pub fn probe_resume(model: &str, usage_file: &Path) -> ExitCode {
     }
     ExitCode::SUCCESS
 }
+
+/// `buddy voice probe-history`.
+pub fn probe_history(model: &str, usage_file: &Path) -> ExitCode {
+    use buddy_voice::HistoryWay;
+
+    let Some((key, rt)) = key_and_runtime() else {
+        return ExitCode::FAILURE;
+    };
+    let q = "What was the code word I asked you to remember? Answer with only the code word.";
+    let speech = match buddy_win::audio::synthesize(q) {
+        Ok(s) if s.rate == buddy_win::audio::MIC_RATE => s,
+        Ok(s) => {
+            eprintln!(
+                "buddy: the offline voice speaks at {} Hz, not 16000",
+                s.rate
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("buddy: offline voice: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let turns = [
+        (
+            "user",
+            "Remember this code word for later: copper heron. Just say okay.",
+        ),
+        ("model", "Okay."),
+        ("user", "Tell me one short fact about owls."),
+        (
+            "model",
+            "Owls can turn their heads about two hundred and seventy degrees.",
+        ),
+    ];
+    let ways = [
+        HistoryWay::Instruction,
+        HistoryWay::UserTurn,
+        HistoryWay::InitialHistory,
+    ];
+    println!(
+        "Three fresh sessions, each given the same earlier conversation another way, then asked {q:?}..."
+    );
+    let cases = match rt.block_on(buddy_voice::probe_history(
+        model,
+        key.expose(),
+        usage_file,
+        &turns,
+        &speech.pcm,
+        &ways,
+    )) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("buddy: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    for c in &cases {
+        let lower = c.answer.to_lowercase();
+        let kept = lower.contains("copper") && lower.contains("heron");
+        println!("\n  {:?}:", c.way);
+        match &c.accepted {
+            Ok(()) => println!("    taken"),
+            Err(e) => println!("    NOT TAKEN: {e}"),
+        }
+        println!(
+            "    unasked before the question: {}",
+            if c.unasked.is_empty() {
+                "nothing".into()
+            } else {
+                format!("{:?}", c.unasked)
+            }
+        );
+        println!(
+            "    answer {:?}: {}",
+            c.answer,
+            if kept { "remembered" } else { "NOT remembered" }
+        );
+        for s in &c.seen {
+            println!(
+                "      {:>6} ms  {}{}",
+                s.ms,
+                s.kind,
+                if s.words.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {:?}", s.words)
+                }
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
