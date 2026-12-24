@@ -223,7 +223,7 @@ Workspace crates (as built; updated 2026-12-23):
     9. tool plumbing: `toolCall` → handler → `toolResponse` with scheduling; `toolCallCancellation` honoured. M3 ships `stop` and a harmless `get_time`; real tools come in M4.
   - *Rules:* the mic is sent only while the talk key is held (or in conversation mode); no screen content leaves the PC in M3; the key is never logged or written to TOML; model, voice and language live in `buddy.toml`; thinking at MINIMAL (fastest, keeps tool scheduling); when Gemini can't be reached Buddy says so with Windows' offline voice instead of going silent.
   - *Accept* (automated: speech made with Windows' offline voice is fed in as mic audio, so runs repeat without a person):
-    - memory across the real hand-over: a code word said at the start is recalled after more than 60 min, across the `goAway` at about 57 min; audio lost at the hand-over measured;
+    - memory across the real hand-over: a code word said at the start is recalled after more than 60 min, across the `goAway` at about 57 min; audio lost at the hand-over measured. **Pending (your call, 2026-12-24): a ~70-minute run, left for later; the hand-over is so far tested only against the fake server;**
     - drops: the socket cut mid-turn 10 times, resumed every time with the context kept;
     - idle: 15 min without speech, no 1008 close;
     - barge-in: talk key pressed while Buddy speaks → silent within 100 ms, 20 of 20;
@@ -231,6 +231,14 @@ Workspace crates (as built; updated 2026-12-23):
     - latency: end of the person's speech to Buddy's first sound, median and p95 reported;
     - transcripts: both sides recorded for every turn of these runs;
     - by hand: a 10-minute real conversation on this laptop's mic and speakers.
+  - *Acceptance results on real Gemini (2026-12-24, `buddy voice accept use --trials 20 --minutes 10 --no-stop-trials` and `accept idle --minutes 15`; numbers in `%LOCALAPPDATA%\Buddy\acceptance`):*
+    - barge-in **20/20 passed**: silent 12 ms (median) and 16 ms (max) after the talk turn starts; 313 ms from the key going down, the 300 ms hold included;
+    - drops **10/10 passed**: resumed in 1.46 s (median, max 2.08), Gemini went on with its answer every time, nothing asked twice, longest silence heard 1.5 s (median, max 2.1); the code word was kept. Found on the way: Gemini sends one resumption handle per connection (at setup), and resuming with it restores the session as it is at the drop, unanswered question included; Buddy used to send the question again, so it was answered twice and every later answer shifted by one. Fixed: a turn whose end reached a resumable session is not sent again unless Gemini stays silent for 2.5 s;
+    - false stops **0** over 10 min (4.1 min of Buddy's own voice); the spoken-stop trials themselves are **set aside (your call)**: the Windows recognizer reports "stop" about 0.8 s after the word even on a headset, and misses it under Buddy's voice through the laptop speakers (0 of 4);
+    - latency: end of speech to Buddy's first sound median 920 ms, p95 1075 ms (from the key's release: 699 / 855 ms), 52 turns; one case of 4.3 s after a stop in an earlier check, not yet explained;
+    - every turn heard its question (52/52) once questions are never repeated: Gemini given byte-identical audio of a question it had answered transcribed it as its own answer (2 of 7 repeats), a harness artefact now removed;
+    - transcripts: both sides written for every turn (not yet checked automatically);
+    - **idle FAILED in both modes**: Google discards a Live session after about 9 minutes without a turn, even with the connection open and Buddy's keep-alive (100 ms of silence a minute): the open connection was closed with 1008 "Requested entity was not found" 8 min 54 s after the last turn, and both resumes were refused ("session not found or expired"), so both started fresh and the code word was lost. Needs a decision: Buddy carrying the conversation into a fresh session itself.
 - **M4. Brain.** `do_task` loop with set-of-marks planning, expectations and re-planning.
   - *Rule:* text read from the screen (pages, mail, documents) reaches the brain marked as data, never as instructions: a page that says "ignore your task and ..." is content, not a command.
   - *Accept:* a 25-task benchmark (open, find, fill, navigate, multi-app) runs with success rate, wrong-click rate, steps and latency logged.
@@ -309,6 +317,23 @@ Built and tested before any voice work, in this order. "Stop reaches every runni
 ## 10b. How Buddy is used (decided 2026-12-23)
 - No app window and no settings screen. Buddy runs in the background; holding Right Ctrl alone brings it up to listen (decided 2026-12-23; Ctrl+Fn is impossible here: Fn never reaches Windows); it does the task and says what happened.
 - A small pop-up chat on top may come later, only if it earns its place.
+
+## 10c. The bigger picture: a Buddy that knows you and grows (direction, not scheduled; your call, 2026-12-24)
+Where Buddy is headed after the milestones above. Kept here so today's design choices don't close the way to it; nothing in it is built ahead of its turn.
+- **Personal.** Buddy learns how *you* work: your apps, your words for things, how you like answers (short, spoken, confirmed or not), your routines.
+- **Proper memory.** Remembering across conversations, days and restarts, not only within one Gemini session: what was said, what was done, what you prefer. Kept on this PC, yours to see, correct and erase.
+- **Learns, adapts, grows.** An agent that gets better at your tasks from its own outcomes (what worked, what you corrected, what failed) and adapts its behaviour on your behalf, within the safety rules (verified actions, stop always wins, screen text is data, never instructions).
+- **First brick, in M3:** the conversation carried across sessions (below, M3 finishing work). It is built as Buddy's own record of the conversation, not Google's, so it can grow into the proper memory.
+- **Open questions for when it is designed:** what is kept and for how long; how memory is chosen for a turn (tokens are not free); how learning is checked so Buddy doesn't learn wrong things; privacy of what is stored.
+
+## 10d. Finishing M3 (decided 2026-12-24)
+In order; M4 starts when these pass, with spoken stop and conversation mode as written-down gaps.
+1. **Commit** today's work (resume fix, acceptance harness, results).
+2. **Conversation carried across sessions.** When Google can't resume (it discards a session after about 9 minutes without a turn, and refuses handles after its limit), Buddy opens a fresh session and gives it the recent conversation from its own record, so it goes on remembering. First check what Gemini Live accepts for this (history in a new session) and what it costs in tokens; tested against the fake, then on real Gemini.
+3. **Small items:** check transcripts automatically in the harness; find the 4.3 s answer after a stop (the stop hotkey takes the same path).
+4. **Re-run** `accept idle --minutes 15` (both modes must recall the code word) and a short `accept use` to check nothing broke.
+5. **By hand:** your 10-minute real conversation.
+6. Pending by your call: the ~70-minute connection-switch run.
 
 ## 11. Risks and open questions
 - Free Gemini quotas may be too small for daily use. Measure tokens per task in M4, then decide on paid Gemini, Ollama Cloud credits or a local model.

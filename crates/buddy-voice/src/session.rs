@@ -63,6 +63,10 @@ pub struct SessionConfig {
     /// the server doesn't hear the past as if it were now. With push-to-talk
     /// nothing is dropped: the turn is marked, and late words beat lost words.
     pub stale_audio: Duration,
+    /// After a drop, how long a resumed connection may stay silent about a
+    /// turn Gemini already holds before the turn is sent again (measured:
+    /// Gemini goes on with its answer within 0.4 s of the new connection).
+    pub replay_after: Duration,
     /// Where connections are counted per day; `None` to not count.
     pub usage_file: Option<PathBuf>,
 }
@@ -98,6 +102,7 @@ impl SessionConfig {
             connect_within: Duration::from_secs(15),
             setup_within: Duration::from_secs(15),
             stale_audio: Duration::from_millis(500),
+            replay_after: Duration::from_millis(2500),
             usage_file: None,
         }
     }
@@ -167,6 +172,7 @@ enum Cmd {
     Send(ClientMessage),
     Audio(Instant, Vec<u8>),
     Renew,
+    Cut,
     Close,
 }
 
@@ -232,6 +238,12 @@ impl Session {
         let _ = self.cmds.send(Cmd::Renew);
     }
 
+    /// Drops the connection without a word, as a network failure would, and
+    /// recovers as from one (acceptance runs measure that recovery).
+    pub fn cut(&self) {
+        let _ = self.cmds.send(Cmd::Cut);
+    }
+
     /// Closes the connection cleanly and waits for the manager to end.
     pub async fn close(mut self) {
         let _ = self.closing.send(true);
@@ -262,6 +274,15 @@ struct Turn {
     audio: Vec<ClientMessage>,
     /// The person released the key (`activityEnd` was sent).
     ended: bool,
+    /// Gemini holds the whole turn: its end was sent on a connection whose
+    /// session can be resumed. A resumed session then has the turn and goes
+    /// on with the answer by itself, so the turn must not be sent again: it
+    /// would be asked twice. Measured on real Gemini: it sends one handle
+    /// per connection, at setup, and resuming with it restores the session
+    /// as it is when the connection drops, turn and all (it keeps
+    /// generating while Buddy is away and streams on from there). If it
+    /// doesn't go on, the turn is sent again after `replay_after`.
+    held: bool,
 }
 
 struct Link {
@@ -296,8 +317,17 @@ struct Manager {
     last_sent: Instant,
     last_activity: Instant,
     in_turn: bool,
+    /// Whether the latest connection resumed the session (else a fresh
+    /// one: it has no earlier turn).
+    last_resumed: bool,
     turn: Option<Turn>,
     go_away_by: Option<Instant>,
+    /// A resumed connection was given no turn because Gemini holds it; by
+    /// then it must have gone on with it, or the turn is sent again.
+    replay_by: Option<Instant>,
+    /// Tool calls Gemini made and hasn't had answered: while any is open,
+    /// Gemini's silence is a wait, not a lost turn.
+    calls_open: std::collections::HashSet<String>,
     /// Given up on reaching the server (and when), until a connection
     /// works again. Meanwhile only something new tries again (see
     /// [`Manager::tries_again`]), so what was queued behind the lost input
@@ -326,15 +356,21 @@ impl Manager {
             last_sent: Instant::now(),
             last_activity: Instant::now(),
             in_turn: false,
+            last_resumed: false,
             turn: None,
             go_away_by: None,
+            replay_by: None,
+            calls_open: std::collections::HashSet::new(),
             gave_up: None,
             dropped_while_lost: 0,
             closing,
         }
     }
 
-    fn emit(&self, e: Event) {
+    fn emit(&mut self, e: Event) {
+        if let Event::Connected { resumed, .. } = e {
+            self.last_resumed = resumed;
+        }
         let _ = self.events.send(e);
     }
 
@@ -364,6 +400,9 @@ impl Manager {
     fn next_wake(&self) -> Option<Instant> {
         let mut at: Option<Instant> = self.go_away_by;
         let mut earliest = |t: Instant| at = Some(at.map_or(t, |a| a.min(t)));
+        if let Some(t) = self.replay_by {
+            earliest(t);
+        }
         if self.link.is_some() {
             match self.cfg.mode {
                 Mode::Always => earliest(self.last_sent + self.cfg.keepalive_after),
@@ -404,9 +443,23 @@ impl Manager {
                 }
                 ClientMessage::audio(&pcm)
             }
-            Cmd::Send(m) => m,
+            Cmd::Send(m) => {
+                if let ClientMessage::ToolResponse(r) = &m {
+                    for f in &r.function_responses {
+                        self.calls_open.remove(&f.id);
+                    }
+                }
+                m
+            }
             Cmd::Renew => {
                 self.renew().await;
+                return;
+            }
+            Cmd::Cut => {
+                if self.link.is_some() {
+                    self.recover("cut by Buddy (an acceptance run)".into())
+                        .await;
+                }
                 return;
             }
             Cmd::Close => return,
@@ -493,6 +546,7 @@ impl Manager {
                 link: 0,
                 audio: Vec::new(),
                 ended: false,
+                held: false,
             });
         } else {
             let Some(t) = self.turn.as_mut() else {
@@ -514,6 +568,7 @@ impl Manager {
         } else {
             self.replay_turn().await
         };
+        self.mark_held(&result);
         if let Err(why) = result {
             self.recover(why).await;
             if self.link.is_some() && self.turn.as_ref().is_some_and(|t| !t.ended) {
@@ -547,17 +602,53 @@ impl Manager {
         }
         self.turn = Some(Turn {
             link: if result.is_ok() { current } else { 0 },
+            held: false,
             ..t
         });
         result
     }
 
     /// After a new connection: a finished turn still waiting for its answer
-    /// is asked again there.
+    /// is asked again there, unless Gemini holds it (then it goes on by
+    /// itself; it is asked again only if it doesn't).
     async fn after_new_link(&mut self) {
-        if self.turn.as_ref().is_some_and(|t| t.ended) {
-            let _ = self.replay_turn().await;
+        match &self.turn {
+            Some(t) if t.ended && t.held && self.last_resumed => {
+                tracing::info!("Gemini holds the turn: waiting for it to go on with the answer");
+                self.in_turn = true;
+                self.replay_by = Some(Instant::now() + self.cfg.replay_after);
+            }
+            Some(t) if t.ended => {
+                if t.held {
+                    // Held by a session that couldn't be resumed: the new
+                    // one never had it, and what was answered is gone.
+                    self.emit(Event::TurnLost);
+                }
+                let _ = self.replay_turn().await;
+            }
+            _ => {}
         }
+    }
+
+    /// After sending the turn: once its end has reached a connection whose
+    /// session can be resumed, Gemini holds it.
+    fn mark_held(&mut self, sent: &Result<(), String>) {
+        let current = self.link.as_ref().map_or(0, |l| l.id);
+        let resumable = self.handle.is_some();
+        if let Some(t) = self.turn.as_mut()
+            && sent.is_ok()
+            && t.ended
+            && t.link == current
+            && current != 0
+            && resumable
+        {
+            t.held = true;
+        }
+    }
+
+    /// Whether the turn under way is one Gemini holds.
+    fn held(&self) -> bool {
+        self.turn.as_ref().is_some_and(|t| t.held)
     }
 
     async fn send(&mut self, m: &ClientMessage) -> Result<(), String> {
@@ -582,11 +673,33 @@ impl Manager {
             }
             LinkEvent::Msg(m) => m,
         };
+        tracing::trace!(
+            connection = self.link.as_ref().map_or(0, |l| l.id),
+            kind = %m.kind(),
+            "received"
+        );
         if let Some(u) = m.session_resumption_update
             && u.resumable
             && let Some(h) = u.new_handle.filter(|h| !h.is_empty())
         {
             self.handle = Some(h);
+            let current = self.link.as_ref().map_or(0, |l| l.id);
+            if let Some(t) = self.turn.as_mut()
+                && t.ended
+                && t.link == current
+            {
+                t.held = true;
+            }
+        }
+        let goes_on = m.tool_call.is_some()
+            || m.server_content.as_ref().is_some_and(|c| {
+                c.model_turn.is_some()
+                    || c.turn_complete
+                    || c.interrupted
+                    || c.output_transcription.is_some()
+            });
+        if goes_on && self.replay_by.take().is_some() {
+            tracing::info!("Gemini went on with the turn on the new connection");
         }
         if let Some(c) = m.server_content {
             self.last_activity = Instant::now();
@@ -618,9 +731,14 @@ impl Manager {
             }
         }
         if let Some(t) = m.tool_call {
+            self.calls_open
+                .extend(t.function_calls.iter().map(|c| c.id.clone()));
             self.emit(Event::ToolCall(t.function_calls));
         }
         if let Some(t) = m.tool_call_cancellation {
+            for id in &t.ids {
+                self.calls_open.remove(id);
+            }
             self.emit(Event::ToolCancelled(t.ids));
         }
         if let Some(total) = m.usage_metadata.and_then(|u| u.total_token_count) {
@@ -645,11 +763,27 @@ impl Manager {
     }
 
     async fn tick(&mut self) {
+        if self.replay_by.is_some_and(|t| Instant::now() >= t) {
+            self.replay_by = None;
+            if self.calls_open.is_empty()
+                && self.link.is_some()
+                && self.turn.as_ref().is_some_and(|t| t.ended)
+            {
+                tracing::warn!(
+                    "Gemini said nothing more about the turn on the new connection: asking again"
+                );
+                self.in_turn = false;
+                self.emit(Event::TurnLost);
+                let _ = self.replay_turn().await;
+            }
+        }
         if self.go_away_by.is_some_and(|t| Instant::now() >= t) {
             // Out of time: switch even mid-reply.
             if self.in_turn {
                 self.in_turn = false;
-                self.emit(Event::TurnLost);
+                if !self.held() {
+                    self.emit(Event::TurnLost);
+                }
             }
             self.hand_over().await;
             return;
@@ -701,9 +835,13 @@ impl Manager {
     async fn recover(&mut self, why: String) {
         tracing::warn!("connection lost: {why}");
         self.drop_link().await;
+        self.replay_by = None;
         if self.in_turn {
             self.in_turn = false;
-            self.emit(Event::TurnLost);
+            // A turn Gemini holds is not lost: the resumed session goes on.
+            if !self.held() {
+                self.emit(Event::TurnLost);
+            }
         }
         self.go_away_by = None;
         // A turn not yet answered is never given up silently.
@@ -791,6 +929,7 @@ impl Manager {
                     Ok(l) => {
                         let connection = l.id;
                         self.link = Some(l);
+                        self.calls_open.clear();
                         self.emit(Event::ContextLost);
                         self.emit(Event::Connected {
                             connection,

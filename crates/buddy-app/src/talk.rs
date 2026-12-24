@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use buddy_core::config::{Connection, MicProcessing, TalkKey, Voice};
 use buddy_core::supervisor::{StopReason, Supervisor};
@@ -207,13 +207,52 @@ pub struct Running {
     tx: mpsc::UnboundedSender<Input>,
     task: tokio::task::JoinHandle<()>,
     stats: Arc<Mutex<Stats>>,
-    mic: Mic,
+    /// None when fed (`Ears::Fed`).
+    mic: Option<Mic>,
+    feed: Feed,
     out: Arc<Voiced>,
-    _talk: TalkKeyThread,
+    _talk: Option<TalkKeyThread>,
     /// Ended after the microphone (which feeds it).
     _stop_word: Option<Arc<StopWord>>,
     /// Closed (all lines written) once the agent has ended.
     _transcript: Option<Arc<Transcript>>,
+}
+
+/// Where the voice hears from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ears {
+    /// The microphone and the talk key: real use.
+    Real,
+    /// Fed through [`Running::feed`] (frames and key events): the
+    /// acceptance runs. Everything else is as in real use.
+    Fed,
+}
+
+/// What reaches Buddy's ears: microphone frames go to the agent and the
+/// stop word alike, and talk-key events to the agent. The microphone uses
+/// it too, so a fed run takes the same path.
+#[derive(Clone)]
+pub struct Feed {
+    tx: mpsc::UnboundedSender<Input>,
+    stop_word: Option<Arc<StopWord>>,
+}
+
+impl Feed {
+    pub fn frame(&self, pcm: Vec<i16>, captured_at: Instant) {
+        if let Some(sw) = &self.stop_word {
+            sw.feed(&pcm, captured_at);
+        }
+        let _ = self.tx.send(Input::Frame(Frame { pcm, captured_at }));
+    }
+
+    pub fn talk(&self, t: Talk) {
+        let _ = self.tx.send(Input::Talk(t));
+    }
+
+    /// Cuts the connection as a network failure would (acceptance runs).
+    pub fn cut(&self) {
+        let _ = self.tx.send(Input::Cut);
+    }
 }
 
 /// The offline stop word, if it is on and Windows can do it; what it hears
@@ -272,6 +311,8 @@ pub fn start(
     usage_file: &Path,
     transcripts: Option<PathBuf>,
     supervisor: Option<Arc<Supervisor>>,
+    ears: Ears,
+    watch: Option<mpsc::UnboundedSender<Note>>,
 ) -> Result<Running, String> {
     let (tx, rx) = mpsc::unbounded_channel::<Input>();
     let transcript = match transcripts {
@@ -289,8 +330,10 @@ pub fn start(
         None => None,
     };
     let stop_word = stop_word(voice, &tx);
-    let listener = stop_word.clone();
-    let frames = tx.clone();
+    let feed = Feed {
+        tx: tx.clone(),
+        stop_word: stop_word.clone(),
+    };
     let mic_cfg = MicConfig {
         processing: match voice.mic_processing {
             MicProcessing::Default => Processing::Default,
@@ -300,16 +343,16 @@ pub fn start(
         },
         ..MicConfig::default()
     };
-    let mic = Mic::start(mic_cfg, move |f| {
-        if let Some(sw) = &listener {
-            sw.feed(&f.pcm, f.captured_at);
+    let mic = match ears {
+        Ears::Real => {
+            let ears = feed.clone();
+            Some(
+                Mic::start(mic_cfg, move |f| ears.frame(f.pcm, f.captured_at))
+                    .map_err(|e| format!("the microphone: {e}"))?,
+            )
         }
-        let _ = frames.send(Input::Frame(Frame {
-            pcm: f.pcm,
-            captured_at: f.captured_at,
-        }));
-    })
-    .map_err(|e| format!("the microphone: {e}"))?;
+        Ears::Fed => None,
+    };
     let speaker =
         Speaker::start(SpeakerConfig::default()).map_err(|e| format!("the speaker: {e}"))?;
     let talk_cfg = TalkConfig {
@@ -320,15 +363,22 @@ pub fn start(
         hold: Duration::from_millis(u64::from(voice.talk_hold_ms)),
         ..TalkConfig::default()
     };
-    let keys = tx.clone();
-    let talk = TalkKeyThread::start(talk_cfg, move |e| {
-        let _ = keys.send(Input::Talk(match e {
-            TalkEvent::Start { pressed_at } => Talk::Start { pressed_at },
-            TalkEvent::End { released_at } => Talk::End { released_at },
-            TalkEvent::Cancel => Talk::Cancel,
-        }));
-    })
-    .map_err(|e| format!("the talk key: {e}"))?;
+    let talk = match ears {
+        Ears::Real => {
+            let keys = feed.clone();
+            Some(
+                TalkKeyThread::start(talk_cfg, move |e| {
+                    keys.talk(match e {
+                        TalkEvent::Start { pressed_at } => Talk::Start { pressed_at },
+                        TalkEvent::End { released_at } => Talk::End { released_at },
+                        TalkEvent::Cancel => Talk::Cancel,
+                    });
+                })
+                .map_err(|e| format!("the talk key: {e}"))?,
+            )
+        }
+        Ears::Fed => None,
+    };
     if let Some(sup) = &supervisor {
         let stops = tx.clone();
         // Weak: a stop listener lives as long as the supervisor, and the
@@ -383,14 +433,17 @@ pub fn start(
     println!(
         "Buddy is listening for {key_name}: hold it alone and speak, release to send.\n  \
          microphone: {} ({:?} processing; echo cancellation {})\n  speaker:    {}\n  model:      {} ({:?})",
-        mic.info().device.name,
+        mic.as_ref()
+            .map_or("(fed by an acceptance run)".into(), |m| m
+                .info()
+                .device
+                .name),
         voice.mic_processing,
-        if mic.info().echo.on {
-            "on"
-        } else if mic.info().echo.offered {
-            "offered, off"
-        } else {
-            "not offered"
+        match mic.as_ref().map(|m| m.info().echo) {
+            Some(e) if e.on => "on",
+            Some(e) if e.offered => "offered, off",
+            Some(_) => "not offered",
+            None => "-",
         },
         speaker.info().device.name,
         voice.model,
@@ -398,7 +451,7 @@ pub fn start(
     );
     tracing::info!(
         target: "buddy::voice",
-        microphone = %mic.info().device.name,
+        microphone = %mic.as_ref().map_or("(fed)".into(), |m| m.info().device.name),
         speaker = %speaker.info().device.name,
         model = %voice.model,
         "voice on"
@@ -413,56 +466,61 @@ pub fn start(
         ..AgentConfig::default()
     };
     let task = tokio::spawn(async move {
-        agent::run(session, rx, &*o, agent_cfg, tools, move |n| match n {
-            Note::Listening(n) => println!("● listening… (turn {n})"),
-            Note::Turn(t) => {
-                if let Some(tr) = &tr {
-                    tr.turn(buddy_win::clock::now().0, &t);
+        agent::run(session, rx, &*o, agent_cfg, tools, move |n| {
+            if let Some(w) = &watch {
+                let _ = w.send(n.clone());
+            }
+            match n {
+                Note::Listening(n) => println!("● listening… (turn {n})"),
+                Note::Turn(t) => {
+                    if let Some(tr) = &tr {
+                        tr.turn(buddy_win::clock::now().0, &t);
+                    }
+                    report(&t, &mut s.lock().unwrap());
                 }
-                report(&t, &mut s.lock().unwrap());
-            }
-            Note::Stopped { speaking } => {
-                tracing::info!(target: "buddy::voice", speaking, "stopped");
-                if speaking {
-                    println!("  (stopped)");
+                Note::Stopped { speaking } => {
+                    tracing::info!(target: "buddy::voice", speaking, "stopped");
+                    if speaking {
+                        println!("  (stopped)");
+                    }
                 }
-            }
-            Note::Connected {
-                connection,
-                resumed,
-            } => {
-                tracing::info!(target: "buddy::voice", connection, resumed, "connected");
-            }
-            Note::Reconnecting { attempt, why } => {
-                println!("  (reconnecting, attempt {attempt}: {why})");
-            }
-            Note::ContextLost => println!("  (Gemini lost the conversation; starting fresh)"),
-            Note::Lost(why) => println!("  (can't reach Gemini: {why})"),
-            Note::Tool(t) => {
-                if let Some(tr) = &tr {
-                    tr.tool(buddy_win::clock::now().0, &t);
+                Note::Connected {
+                    connection,
+                    resumed,
+                } => {
+                    tracing::info!(target: "buddy::voice", connection, resumed, "connected");
                 }
-                println!(
-                    "  [tool {}: {:?} in {} ms]",
-                    t.name,
-                    t.ended,
-                    t.took.as_millis()
-                );
-                tracing::info!(
-                    target: "buddy::voice",
-                    tool = %t.name,
-                    args = %t.args,
-                    ended = ?t.ended,
-                    took_ms = t.took.as_millis(),
-                    response = ?t.response,
-                    "tool"
-                );
-            }
-            Note::StopWord { text, verdict } => {
-                tracing::info!(target: "buddy::voice", %text, ?verdict, "stop word");
-                if verdict == StopWordVerdict::Stop {
-                    println!("  (heard \"{text}\")");
-                    stop(StopReason::Word);
+                Note::Reconnecting { attempt, why } => {
+                    println!("  (reconnecting, attempt {attempt}: {why})");
+                }
+                Note::ContextLost => println!("  (Gemini lost the conversation; starting fresh)"),
+                Note::Lost(why) => println!("  (can't reach Gemini: {why})"),
+                Note::Tool(t) => {
+                    if let Some(tr) = &tr {
+                        tr.tool(buddy_win::clock::now().0, &t);
+                    }
+                    println!(
+                        "  [tool {}: {:?} in {} ms]",
+                        t.name,
+                        t.ended,
+                        t.took.as_millis()
+                    );
+                    tracing::info!(
+                        target: "buddy::voice",
+                        tool = %t.name,
+                        args = %t.args,
+                        ended = ?t.ended,
+                        took_ms = t.took.as_millis(),
+                        response = ?t.response,
+                        "tool"
+                    );
+                }
+                Note::StopWord { text, verdict } => {
+                    tracing::info!(target: "buddy::voice", %text, ?verdict, "stop word");
+                    if verdict == StopWordVerdict::Stop {
+                        println!("  (heard \"{text}\")");
+                        stop(StopReason::Word);
+                    }
                 }
             }
         })
@@ -473,6 +531,7 @@ pub fn start(
         task,
         stats,
         mic,
+        feed,
         out,
         _talk: talk,
         _stop_word: stop_word,
@@ -481,6 +540,16 @@ pub fn start(
 }
 
 impl Running {
+    /// What the speaker still has to play.
+    pub fn pending(&self) -> Duration {
+        self.out.pending()
+    }
+
+    /// Buddy's ears, for an acceptance run (`Ears::Fed`).
+    pub fn feed(&self) -> Feed {
+        self.feed.clone()
+    }
+
     /// Ends the voice: the turn under way is reported, the connection
     /// closed, and a summary printed.
     pub async fn quit(self) {
@@ -494,7 +563,7 @@ impl Running {
         let stats = self.stats.lock().unwrap();
         let mut l = stats.latencies.clone();
         l.sort_by(f64::total_cmp);
-        let (sp, mc) = (self.out.0.stats(), self.mic.stats());
+        let sp = self.out.0.stats();
         println!(
             "Bye. {} turns: {} answered, {} interrupted, {} stopped, {} unanswered, {} unreachable, {} timed out, {} shortcuts.",
             stats.turns,
@@ -514,15 +583,23 @@ impl Running {
                 l[l.len() - 1]
             );
         }
-        println!(
-            "  speaker: {} stutters, {} flushes; mic: {} frames, {:.0}% digital silence, {} gaps, {} reopened",
-            sp.stutters,
-            sp.flushes,
-            mc.frames,
-            100.0 * mc.zero_frames as f64 / mc.frames.max(1) as f64,
-            mc.gaps,
-            mc.reopened
+        print!(
+            "  speaker: {} stutters, {} flushes",
+            sp.stutters, sp.flushes
         );
+        match &self.mic {
+            Some(m) => {
+                let mc = m.stats();
+                println!(
+                    "; mic: {} frames, {:.0}% digital silence, {} gaps, {} reopened",
+                    mc.frames,
+                    100.0 * mc.zero_frames as f64 / mc.frames.max(1) as f64,
+                    mc.gaps,
+                    mc.reopened
+                );
+            }
+            None => println!("; mic: fed"),
+        }
     }
 }
 
@@ -540,7 +617,7 @@ pub fn talk(voice: &Voice, key: &str, usage_file: &Path, transcripts: Option<Pat
         }
     };
     rt.block_on(async {
-        let running = match start(voice, key, usage_file, transcripts, None) {
+        let running = match start(voice, key, usage_file, transcripts, None, Ears::Real, None) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("buddy: {e}");

@@ -80,6 +80,24 @@ pub struct State {
     pub complete_before_tool_answer: bool,
     /// Each tool response's `scheduling`, as sent.
     pub tool_schedulings: Vec<Option<String>>,
+    /// As real Gemini (measured with `buddy voice probe-resume` and an
+    /// acceptance run's trace): one resumption handle per connection, at
+    /// setup, and resuming with it restores the session as it is now, turn
+    /// and all; an answer under way when the connection drops goes on
+    /// being generated in real time, and a connection resuming the session
+    /// streams the rest from wherever it has got to.
+    pub like_gemini: bool,
+    /// With `like_gemini`, per session: the answer generated while no one
+    /// is connected: pieces left, since when, its text.
+    pub generating: HashMap<u32, (u32, Instant, String)>,
+    /// With `like_gemini`: answers resumed on a new connection.
+    pub resumed_answers: u32,
+    /// With `spoken_pieces`: a push-to-talk answer starts this long after
+    /// the turn ends.
+    pub answer_delay: Option<Duration>,
+    /// A new turn doesn't cancel an answer that hasn't begun: it is spoken
+    /// anyway, as seen on real Gemini when the person asked again quickly.
+    pub late_answers: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -226,6 +244,29 @@ pub async fn serve(
             json!({"sessionResumptionUpdate": {"newHandle": first_handle, "resumable": true}}),
         ))
         .await;
+    const PIECE: Duration = Duration::from_millis(100);
+    // An answer being spoken: pieces left, when the next is due, its text.
+    let mut speaking: Option<(u32, Instant, String)> = None;
+    {
+        let mut s = st.lock().unwrap();
+        if s.like_gemini
+            && let Some((left, since, text)) = s.generating.remove(&session)
+        {
+            // Generated while away is lost; the rest streams from here.
+            let gone = (since.elapsed().as_millis() / PIECE.as_millis()) as u32;
+            if left > gone {
+                s.resumed_answers += 1;
+                speaking = Some((left - gone, Instant::now(), format!("{text} (went on)")));
+            }
+        }
+    }
+    if let Some((_, _, text)) = &speaking {
+        let _ = ws
+            .send(j(
+                json!({"serverContent": {"outputTranscription": {"text": text}}}),
+            ))
+            .await;
+    }
     let audio = |n: usize| {
         use base64::Engine;
         json!({"serverContent": {"modelTurn": {"parts": [{"inlineData": {
@@ -234,8 +275,6 @@ pub async fn serve(
     };
     let mut last_input = Instant::now();
     let mut ends_at: Option<Instant> = None;
-    // An answer being spoken: pieces left, when the next is due, its text.
-    let mut speaking: Option<(u32, Instant, String)> = None;
     // An answer waiting for its tool call's response: pieces, text.
     let mut after_tool: Option<(u32, String)> = None;
     let mut calls = 0u32;
@@ -245,7 +284,8 @@ pub async fn serve(
     let mut follow_up_next: Option<u32> = None;
     // A call to cancel: when, and its id.
     let mut cancel_at: Option<(Instant, String)> = None;
-    const PIECE: Duration = Duration::from_millis(100);
+    // Whether the answer being spoken has sent any audio yet.
+    let mut begun = speaking.is_some();
     loop {
         let idle = st.lock().unwrap().idle_close;
         let mut wake = idle.map(|d| last_input + d);
@@ -315,7 +355,8 @@ pub async fn serve(
                     continue;
                 }
                 if r.get("activityStart").is_some() {
-                    if speaking.take().is_some() {
+                    let keep = !begun && st.lock().unwrap().late_answers;
+                    if !keep && speaking.take().is_some() {
                         // The person spoke over the answer: Gemini stops it.
                         st.lock().unwrap().interruptions += 1;
                         let _ = ws.send(j(json!({"serverContent": {"interrupted": true}}))).await;
@@ -401,7 +442,9 @@ pub async fn serve(
                         continue;
                     }
                     let _ = ws.send(j(json!({"serverContent": {"outputTranscription": {"text": reply}}}))).await;
-                    speaking = Some((pieces, Instant::now(), reply));
+                    let delay = st.lock().unwrap().answer_delay.unwrap_or_default();
+                    speaking = Some((pieces, Instant::now() + delay, reply));
+                    begun = false;
                     continue;
                 }
                 let _ = ws.send(j(audio(480))).await;
@@ -431,6 +474,7 @@ pub async fn serve(
                 if let Some((left, at, _)) = speaking.as_mut() && Instant::now() >= *at {
                     // 100 ms of 24 kHz 16-bit audio.
                     if ws.send(j(audio(4800))).await.is_err() { break }
+                    begun = true;
                     *left -= 1;
                     *at += PIECE;
                     if *left == 0 {
@@ -452,6 +496,14 @@ pub async fn serve(
                 }
                 break;
             }
+        }
+    }
+    {
+        let mut s = st.lock().unwrap();
+        if s.like_gemini
+            && let Some((left, _, text)) = speaking
+        {
+            s.generating.insert(session, (left, Instant::now(), text));
         }
     }
     return_open(&st);

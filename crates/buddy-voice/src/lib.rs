@@ -504,3 +504,207 @@ mod tests {
         assert_eq!(redact("x", ""), "x");
     }
 }
+
+/// Where `probe_resume` cuts the first connection.
+#[derive(Debug, Clone, Copy)]
+pub enum CutAt {
+    /// Right after the turn's end is sent, before any answer.
+    AfterTurn,
+    /// This long after the answer's first sound arrives.
+    IntoAnswer(Duration),
+}
+
+/// One message, timed from the turn's end (`activity end`).
+#[derive(Debug, Clone)]
+pub struct Seen {
+    pub ms: i64,
+    pub kind: String,
+    pub words: String,
+}
+
+/// What Gemini did around one cut.
+#[derive(Debug, Clone)]
+pub struct ResumeCase {
+    pub cut: CutAt,
+    pub before_cut: Vec<Seen>,
+    /// When the cut came (from the turn's end), and the handle resumed with
+    /// (when it arrived).
+    pub cut_ms: i64,
+    pub handle_ms: Option<i64>,
+    pub resumed: Result<(), String>,
+    /// On the resumed connection, sending nothing: everything for 12 s.
+    pub after_resume: Vec<Seen>,
+}
+
+/// Gemini's behaviour when a connection drops mid-turn and the session is
+/// resumed with the latest handle, nothing re-sent: does the resumed
+/// session hold the question, finish the answer, or start over? One
+/// spoken push-to-talk question (16 kHz PCM) per case, two connections
+/// each.
+pub async fn probe_resume(
+    model: &str,
+    key: &str,
+    usage_file: &Path,
+    question: &[i16],
+    cuts: &[CutAt],
+) -> Result<Vec<ResumeCase>, VoiceError> {
+    let mut out = Vec::new();
+    for &cut in cuts {
+        let mut cfg = SessionConfig::new(model, "", Mode::Always);
+        cfg.push_to_talk = true;
+        let (mut ws, _) = open_with(key, usage_file, model, &cfg, None).await?;
+        ws.send(Message::text(json(&ClientMessage::activity_start())))
+            .await
+            .map_err(|e| VoiceError::Connect(redact(&e.to_string(), key)))?;
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        for f in question.chunks(320) {
+            tick.tick().await;
+            let pcm: Vec<u8> = f.iter().flat_map(|v| v.to_le_bytes()).collect();
+            ws.send(Message::text(json(&ClientMessage::audio(&pcm))))
+                .await
+                .map_err(|e| VoiceError::Connect(redact(&e.to_string(), key)))?;
+        }
+        ws.send(Message::text(json(&ClientMessage::activity_end())))
+            .await
+            .map_err(|e| VoiceError::Connect(redact(&e.to_string(), key)))?;
+        let end = Instant::now();
+        let ms = |t: Instant| t.saturating_duration_since(end).as_millis() as i64;
+        let mut before_cut = Vec::new();
+        let mut handle: Option<(String, Instant)> = None;
+        let mut first_sound: Option<Instant> = None;
+        loop {
+            let cut_now = match cut {
+                CutAt::AfterTurn => Instant::now() >= end + Duration::from_millis(100),
+                CutAt::IntoAnswer(d) => first_sound.is_some_and(|f| Instant::now() >= f + d),
+            };
+            if cut_now {
+                break;
+            }
+            let wait = match (cut, first_sound) {
+                (CutAt::AfterTurn, _) => {
+                    (end + Duration::from_millis(100)).saturating_duration_since(Instant::now())
+                }
+                (CutAt::IntoAnswer(d), Some(f)) => {
+                    (f + d).saturating_duration_since(Instant::now())
+                }
+                (CutAt::IntoAnswer(_), None) => REPLY_WITHIN,
+            };
+            let m = match tokio::time::timeout(
+                wait,
+                next(&mut ws, REPLY_WITHIN, "waiting for the answer", key),
+            )
+            .await
+            {
+                Err(_) => continue,
+                Ok(m) => m?,
+            };
+            let now = Instant::now();
+            if let Some(h) = m
+                .session_resumption_update
+                .as_ref()
+                .and_then(|u| u.new_handle.clone())
+                .filter(|h| !h.is_empty())
+            {
+                handle = Some((h, now));
+            }
+            if first_sound.is_none()
+                && m.server_content
+                    .as_ref()
+                    .is_some_and(|c| c.model_turn.is_some())
+            {
+                first_sound = Some(now);
+            }
+            before_cut.push(Seen {
+                ms: ms(now),
+                kind: m.kind(),
+                words: words(&m),
+            });
+        }
+        // The cut: no close frame, as a network failure.
+        let cut_ms = ms(Instant::now());
+        drop(ws);
+        let handle_ms = handle.as_ref().map(|(_, t)| ms(*t));
+        let mut after_resume = Vec::new();
+        let resumed = match &handle {
+            None => Err("no resumption handle had arrived".to_owned()),
+            Some((h, _)) => match open_with(key, usage_file, model, &cfg, Some(h)).await {
+                Err(e) => Err(e.to_string()),
+                Ok((mut ws, _)) => {
+                    let until = Instant::now() + Duration::from_secs(12);
+                    while let Some(left) = until.checked_duration_since(Instant::now()) {
+                        match next(&mut ws, left, "listening after the resume", key).await {
+                            Ok(m) => after_resume.push(Seen {
+                                ms: ms(Instant::now()),
+                                kind: m.kind(),
+                                words: words(&m),
+                            }),
+                            Err(VoiceError::Timeout(..)) => break,
+                            Err(e) => {
+                                after_resume.push(Seen {
+                                    ms: ms(Instant::now()),
+                                    kind: format!("ended: {e}"),
+                                    words: String::new(),
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    let _ = ws.close(None).await;
+                    Ok(())
+                }
+            },
+        };
+        out.push(ResumeCase {
+            cut,
+            before_cut,
+            cut_ms,
+            handle_ms,
+            resumed,
+            after_resume,
+        });
+    }
+    Ok(out)
+}
+
+fn json(m: &ClientMessage) -> String {
+    serde_json::to_string(m).expect("client messages serialize")
+}
+
+fn words(m: &ServerMessage) -> String {
+    m.server_content
+        .as_ref()
+        .and_then(|c| c.output_transcription.as_ref())
+        .and_then(|t| t.text.clone())
+        .unwrap_or_default()
+}
+
+/// Connects and sets up as `cfg` says, resuming `handle` if given.
+async fn open_with(
+    key: &str,
+    usage_file: &Path,
+    model: &str,
+    cfg: &SessionConfig,
+    handle: Option<&str>,
+) -> Result<(Socket, u32), VoiceError> {
+    let url = format!("{}?key={key}", protocol::ENDPOINT);
+    let (mut ws, _) = tokio::time::timeout(CONNECT_WITHIN, tokio_tungstenite::connect_async(url))
+        .await
+        .map_err(|_| VoiceError::Timeout(CONNECT_WITHIN, "connecting"))?
+        .map_err(|e| VoiceError::Connect(redact(&e.to_string(), key)))?;
+    let requests_today = usage::count_request(usage_file, model).unwrap_or_else(|e| {
+        tracing::warn!("could not record today's request count: {e}");
+        usage::requests_today(usage_file, model)
+    });
+    ws.send(Message::text(json(&cfg.setup(handle.map(str::to_owned)))))
+        .await
+        .map_err(|e| VoiceError::Connect(redact(&e.to_string(), key)))?;
+    loop {
+        if next(&mut ws, SETUP_WITHIN, "setting up", key)
+            .await?
+            .setup_complete
+            .is_some()
+        {
+            return Ok((ws, requests_today));
+        }
+    }
+}

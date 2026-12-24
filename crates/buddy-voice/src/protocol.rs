@@ -242,6 +242,91 @@ pub struct ServerMessage {
     pub go_away: Option<GoAway>,
     pub session_resumption_update: Option<ResumptionUpdate>,
     pub usage_metadata: Option<Usage>,
+    /// Fields Buddy doesn't read: their names go to the trace log.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, Value>,
+}
+
+impl ServerMessage {
+    /// What the message carries, for the log: kinds and sizes only, never
+    /// words or audio.
+    pub fn kind(&self) -> String {
+        let mut k: Vec<String> = Vec::new();
+        if self.setup_complete.is_some() {
+            k.push("setup complete".into());
+        }
+        if let Some(c) = &self.server_content {
+            if let Some(t) = &c.model_turn {
+                let bytes: usize = t
+                    .parts
+                    .iter()
+                    .filter_map(|p| p.inline_data.as_ref())
+                    .map(|b| decoded_len(&b.data))
+                    .sum();
+                k.push(format!("audio {bytes} bytes"));
+            }
+            if c.output_transcription
+                .as_ref()
+                .is_some_and(|t| t.text.is_some())
+            {
+                k.push("words".into());
+            }
+            if c.input_transcription
+                .as_ref()
+                .is_some_and(|t| t.text.is_some())
+            {
+                k.push("heard".into());
+            }
+            if c.generation_complete {
+                k.push("generation complete".into());
+            }
+            if c.interrupted {
+                k.push("interrupted".into());
+            }
+            if c.turn_complete {
+                k.push("turn complete".into());
+            }
+            if c.output_transcription
+                .as_ref()
+                .is_some_and(|t| t.text.is_none())
+                || c.input_transcription
+                    .as_ref()
+                    .is_some_and(|t| t.text.is_none())
+            {
+                k.push("a transcription without text".into());
+            }
+            for name in c.other.keys() {
+                k.push(format!("content.{name}"));
+            }
+        }
+        for name in self.other.keys() {
+            k.push(format!("unread {name}"));
+        }
+        if let Some(t) = &self.tool_call {
+            k.push(format!("tool call x{}", t.function_calls.len()));
+        }
+        if self.tool_call_cancellation.is_some() {
+            k.push("tool cancellation".into());
+        }
+        if self.go_away.is_some() {
+            k.push("go away".into());
+        }
+        if let Some(u) = &self.session_resumption_update {
+            k.push(format!(
+                "resumption update (resumable {}, handle {})",
+                u.resumable,
+                u.new_handle.as_ref().is_some_and(|h| !h.is_empty())
+            ));
+        }
+        if self.usage_metadata.is_some() {
+            k.push("usage".into());
+        }
+        if k.is_empty() {
+            "empty".into()
+        } else {
+            k.join(" + ")
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -256,6 +341,9 @@ pub struct ServerContent {
     pub interrupted: bool,
     pub output_transcription: Option<Transcription>,
     pub input_transcription: Option<Transcription>,
+    /// Fields Buddy doesn't read: their names go to the trace log.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]

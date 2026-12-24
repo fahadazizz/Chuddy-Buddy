@@ -1055,3 +1055,75 @@ fn heard_by_gemini(model: &str, usage: &Path, turns: &[Vec<u8>]) -> Result<Vec<S
         Ok(out)
     })
 }
+
+/// `buddy voice probe-resume`: what Gemini does when a connection drops
+/// mid-turn and the session is resumed, nothing re-sent (6 connections).
+pub fn probe_resume(model: &str, usage_file: &Path) -> ExitCode {
+    use buddy_voice::CutAt;
+    use std::time::Duration;
+
+    let Some((key, rt)) = key_and_runtime() else {
+        return ExitCode::FAILURE;
+    };
+    let q = "Tell me a calm story about a lighthouse keeper, in about eighty words.";
+    let speech = match buddy_win::audio::synthesize(q) {
+        Ok(s) if s.rate == buddy_win::audio::MIC_RATE => s,
+        Ok(s) => {
+            eprintln!(
+                "buddy: the offline voice speaks at {} Hz, not 16000",
+                s.rate
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("buddy: offline voice: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cuts = [
+        CutAt::AfterTurn,
+        CutAt::IntoAnswer(Duration::from_millis(100)),
+        CutAt::IntoAnswer(Duration::from_millis(1500)),
+    ];
+    println!("Asking {q:?} three times, cutting the connection at a different point each time...");
+    let cases = match rt.block_on(buddy_voice::probe_resume(
+        model,
+        key.expose(),
+        usage_file,
+        &speech.pcm,
+        &cuts,
+    )) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("buddy: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let show = |s: &buddy_voice::Seen| {
+        let w = if s.words.is_empty() {
+            String::new()
+        } else {
+            format!(" {:?}", s.words)
+        };
+        println!("      {:>6} ms  {}{w}", s.ms, s.kind);
+    };
+    for c in &cases {
+        println!(
+            "\n  cut {:?} (at {} ms; resumed with the handle from {})",
+            c.cut,
+            c.cut_ms,
+            c.handle_ms.map_or("-".into(), |h| format!("{h} ms"))
+        );
+        println!("    before the cut (times from the turn's end):");
+        c.before_cut.iter().for_each(show);
+        match &c.resumed {
+            Ok(()) => println!("    resumed; sent nothing; Gemini sent:"),
+            Err(e) => println!("    NOT RESUMED: {e}"),
+        }
+        if c.resumed.is_ok() && c.after_resume.is_empty() {
+            println!("      nothing in 12 s");
+        }
+        c.after_resume.iter().for_each(show);
+    }
+    ExitCode::SUCCESS
+}

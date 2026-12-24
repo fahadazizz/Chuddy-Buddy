@@ -2,6 +2,7 @@
 //! and the stop hotkey. M1: `buddy see`, what Buddy sees on screen.
 #![forbid(unsafe_code)]
 
+mod accept;
 mod helper;
 mod logging;
 mod see;
@@ -172,6 +173,48 @@ enum VoiceAction {
     /// Check that a conversation survives a closed connection: tell Gemini a
     /// word, let the connection close, reconnect and ask for it (2 connections).
     Check,
+    /// What Gemini does when a connection drops mid-turn and the session is
+    /// resumed: a spoken question cut at three points, nothing re-sent
+    /// (6 connections).
+    ProbeResume,
+    /// M3's acceptance runs on real Gemini and this PC's speaker, without a
+    /// person: Buddy's microphone is fed with spoken questions, room noise
+    /// and its own voice; what it plays is timed on Windows' loopback.
+    /// Plays sound. Results go to %LOCALAPPDATA%\Buddy\acceptance.
+    Accept {
+        #[command(subcommand)]
+        run: AcceptRun,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AcceptRun {
+    /// Barge-in, spoken stop, false stops, connection cuts (conversation
+    /// kept) and answer latency, in one conversation.
+    Use {
+        /// Barge-ins and spoken stops each (cuts: half as many).
+        #[arg(long, default_value_t = 20)]
+        trials: u32,
+        /// Keep asking ordinary questions until the run has lasted this
+        /// long (for the false-stop count).
+        #[arg(long, default_value_t = 10)]
+        minutes: u64,
+        /// Also keep what was played and heard (WAV) and every event, in
+        /// %LOCALAPPDATA%\Buddy\acceptance (for finding out why a trial
+        /// failed).
+        #[arg(long)]
+        keep_audio: bool,
+        /// Leave out the spoken-stop trials (set aside, 2026-12-24); the
+        /// stop word still listens, so false stops are still counted.
+        #[arg(long)]
+        no_stop_trials: bool,
+    },
+    /// A quiet connection in both modes: kept open (always) and closed then
+    /// resumed (on demand); the conversation must survive (2 connections+).
+    Idle {
+        #[arg(long, default_value_t = 15)]
+        minutes: u64,
+    },
 }
 
 /// Distinct exit codes so scripts can tell failures apart.
@@ -280,6 +323,50 @@ fn main() -> ExitCode {
                 Ok(usage) => match action {
                     VoiceAction::Probe { play, non_blocking } => {
                         voice::probe(&voice.model, &usage, play, non_blocking)
+                    }
+                    VoiceAction::ProbeResume => voice::probe_resume(&voice.model, &usage),
+                    VoiceAction::Accept { run } => {
+                        // Never beside a Buddy in use: both would play, and
+                        // a real one would hear the run.
+                        let _instance = match SingleInstance::acquire() {
+                            Ok(i) => i,
+                            Err(InstanceError::AlreadyRunning) => {
+                                return fail(
+                                    exit::ALREADY_RUNNING,
+                                    &"Buddy is running; close it first",
+                                );
+                            }
+                            Err(e) => return fail(exit::OTHER, &e),
+                        };
+                        match run {
+                            AcceptRun::Use {
+                                trials,
+                                minutes,
+                                keep_audio,
+                                no_stop_trials,
+                            } => accept::live(
+                                &voice,
+                                &usage,
+                                known_folder(
+                                    "LOCALAPPDATA",
+                                    &["Buddy", "acceptance", "transcripts"],
+                                )
+                                .ok(),
+                                trials,
+                                minutes,
+                                keep_audio
+                                    .then(|| {
+                                        known_folder(
+                                            "LOCALAPPDATA",
+                                            &["Buddy", "acceptance", "audio"],
+                                        )
+                                        .ok()
+                                    })
+                                    .flatten(),
+                                !no_stop_trials,
+                            ),
+                            AcceptRun::Idle { minutes } => accept::idle(&voice, &usage, minutes),
+                        }
                     }
                     VoiceAction::MicTest => voice::mic_test(),
                     VoiceAction::MicCompare { gemini } => voice::mic_compare(
@@ -543,6 +630,8 @@ fn start_voice(config: &Config, supervisor: &Arc<Supervisor>) -> Option<talk::Ru
         &usage,
         transcripts(&config.voice),
         Some(supervisor.clone()),
+        talk::Ears::Real,
+        None,
     ) {
         Ok(v) => Some(v),
         Err(e) => {

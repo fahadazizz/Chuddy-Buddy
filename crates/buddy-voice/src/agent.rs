@@ -53,6 +53,9 @@ pub enum Input {
     /// The offline stop word heard a stop phrase. The agent judges it
     /// ([`Note::StopWord`]); it does not stop by itself.
     StopWord(StopHeard),
+    /// Cut the connection as a network failure would (acceptance runs: the
+    /// session's recovery is what is measured).
+    Cut,
     Quit,
 }
 
@@ -584,6 +587,7 @@ pub async fn run<O: Out + ?Sized>(
                 let Some(input) = input else { break };
                 match input {
                     Input::Quit => break,
+                    Input::Cut => session.cut(),
                     Input::Frame(f) => {
                         if let Some(end) = ending && f.captured_at >= end {
                             session.activity_end();
@@ -736,6 +740,14 @@ pub async fn run<O: Out + ?Sized>(
                         replying = true;
                         if hush {
                             tracing::debug!(target: "buddy::voice", "answer audio dropped: stopped or given up");
+                        } else if talking {
+                            // The person is talking: their turn isn't over,
+                            // so this answers an earlier one. Not over them.
+                            if let Some(t) = turn.as_mut()
+                                && !t.notes.contains(&DROPPED_WHILE_TALKING)
+                            {
+                                t.notes.push(DROPPED_WHILE_TALKING);
+                            }
                         } else if !discard {
                             if turn.is_none() && !talking {
                                 // Gemini speaks unasked: a non-blocking
@@ -762,7 +774,7 @@ pub async fn run<O: Out + ?Sized>(
                         }
                     }
                     Event::Said(text) => {
-                        if !discard && !hush {
+                        if !discard && !hush && !talking {
                             judge.said.push_back((Instant::now(), text.clone()));
                             if let Some(t) = turn.as_mut() {
                                 t.said.push_str(&text);
@@ -818,6 +830,12 @@ pub async fn run<O: Out + ?Sized>(
                     }
                     Event::Reconnecting { attempt, why, .. } => {
                         online = false;
+                        if let Some(t) = turn.as_mut()
+                            && t.first_audio.is_some()
+                            && !t.notes.contains(&DROPPED_MID_ANSWER)
+                        {
+                            t.notes.push(DROPPED_MID_ANSWER);
+                        }
                         if tell_at.is_none() {
                             tell_at = arm(&mut turn, online, &cfg, out, &mut judge, &mut note);
                         }
@@ -907,11 +925,16 @@ fn arm<O: Out + ?Sized>(
 ) -> Option<tokio::time::Instant> {
     let t = turn.as_ref()?;
     let sent = t.end_sent?;
-    if online || t.told || t.first_audio.is_some() {
+    if online || t.told {
         return None;
     }
     if t.lost {
+        // Given up, even mid-answer: the rest will never come.
         unreachable(turn, out, cfg, judge, note);
+        return None;
+    }
+    if t.first_audio.is_some() {
+        // The answer has begun: Gemini goes on with it once reconnected.
         return None;
     }
     let at = (sent + cfg.unreachable_after).max(Instant::now());
@@ -928,7 +951,7 @@ fn unreachable<O: Out + ?Sized>(
     note: &mut impl FnMut(Note),
 ) {
     let Some(t) = turn.as_mut() else { return };
-    if t.end_sent.is_none() || t.first_audio.is_some() {
+    if t.end_sent.is_none() || (t.first_audio.is_some() && !t.lost) {
         return;
     }
     if !t.told {
@@ -959,6 +982,10 @@ impl Call {
         }
     }
 }
+
+/// Turn notes.
+const DROPPED_WHILE_TALKING: &str = "Gemini's audio while the person was talking was dropped";
+const DROPPED_MID_ANSWER: &str = "connection dropped mid-answer; Gemini went on with it";
 
 /// How long a cancelled tool may take to wind down (release what it holds)
 /// before it is aborted.

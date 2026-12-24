@@ -1194,3 +1194,127 @@ async fn a_turn_closed_in_silence_while_its_tool_runs_is_answered_by_the_result(
     );
     assert_eq!(out.played(), 5 * 4800);
 }
+
+/// A drop mid-answer, on a server that goes on with the answer as Gemini
+/// does: what was already received keeps playing (no flush), the rest
+/// follows, and it is one answered turn, not a second "unasked" one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drop_mid_answer_keeps_playing_and_gemini_goes_on() {
+    let fake = Fake::start().await;
+    fake.st().like_gemini = true;
+    let mut rig = Rig::with(20, AgentConfig::default(), fake, |_| Tools::default()).await;
+    rig.press();
+    rig.speak(25);
+    rig.release();
+    rig.speak(1);
+    rig.wait("the answer starts", Duration::from_secs(5), |r| {
+        r.out.played() >= 3 * 4800
+    })
+    .await;
+    rig.fake.send(Ctl::Drop);
+    rig.wait("the answer ends", Duration::from_secs(8), |r| {
+        r.turns().len() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (fake, out, turns) = rig.quit().await;
+    assert_eq!(turns.len(), 1, "{turns:#?}");
+    assert_eq!(turns[0].outcome, Outcome::Answered);
+    assert!(turns[0].said.ends_with("(went on)"), "{:?}", turns[0].said);
+    assert!(
+        turns[0].notes.iter().any(|n| n.contains("Gemini went on")),
+        "{:?}",
+        turns[0].notes
+    );
+    assert!(out.flushes().is_empty(), "nothing received was thrown away");
+    assert_eq!(fake.st().resumed_answers, 1);
+    // The answer played once: what was generated while away (if anything)
+    // is lost, never repeated.
+    let played = out.played();
+    assert!(played > 3 * 4800 && played <= 20 * 4800, "{played}");
+    assert_eq!(fake.st().interruptions, 0, "nothing sent again over it");
+    // A resumed connection keeps its session's record: one start in all.
+    let order = fake.st().order.clone();
+    let starts = order.iter().flatten().filter(|k| **k == "start").count();
+    assert_eq!(starts, 1, "the question was not sent again: {order:?}");
+}
+
+/// The person asks again before the first question is answered, and the
+/// first answer arrives while they are still talking: it is not played
+/// over them; their new question is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_arriving_while_the_person_talks_is_not_played() {
+    let fake = Fake::start().await;
+    {
+        let mut st = fake.st();
+        st.answer_delay = Some(Duration::from_millis(300));
+        st.late_answers = true;
+    }
+    let mut rig = Rig::with(5, AgentConfig::default(), fake, |_| Tools::default()).await;
+    rig.press();
+    rig.speak(10);
+    rig.release();
+    rig.speak(1);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let second = Instant::now();
+    rig.press();
+    // Talking for a second, in real time: the first answer arrives meanwhile.
+    for _ in 0..50 {
+        rig.speak(1);
+        tokio::time::sleep(FRAME).await;
+    }
+    let during = rig.out.played_after(second);
+    rig.release();
+    rig.speak(1);
+    rig.wait("the second answer", Duration::from_secs(5), |r| {
+        r.turns().len() == 2
+    })
+    .await;
+    let (_, out, turns) = rig.quit().await;
+    assert_eq!(during, 0, "nothing played over the person");
+    assert_eq!(turns[0].outcome, Outcome::NoAnswer);
+    assert_eq!(turns[1].outcome, Outcome::Answered, "{turns:#?}");
+    assert!(
+        turns[1]
+            .notes
+            .iter()
+            .any(|n| n.contains("while the person was talking")),
+        "{:?}",
+        turns[1].notes
+    );
+    assert_eq!(out.played_after(second), 5 * 4800, "only the second answer");
+}
+
+/// The connection drops mid-answer and Gemini can't be reached again: the
+/// rest will never come, so the person is told (after what was received)
+/// and the turn ends as unreachable instead of staying open.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_cut_off_for_good_is_told_and_ended() {
+    let fake = Fake::start().await;
+    fake.st().like_gemini = true;
+    let mut rig = Rig::with(20, offline_cfg(Duration::from_secs(3)), fake, |_| {
+        Tools::default()
+    })
+    .await;
+    rig.press();
+    rig.speak(25);
+    rig.release();
+    rig.speak(1);
+    rig.wait("the answer starts", Duration::from_secs(5), |r| {
+        r.out.played() >= 3 * 4800
+    })
+    .await;
+    let received = rig.out.played();
+    rig.fake.st().down = true;
+    rig.fake.send(Ctl::Drop);
+    rig.wait("the give-up", Duration::from_secs(5), |r| {
+        r.turns().len() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_, out, turns) = rig.quit().await;
+    assert_eq!(turns[0].outcome, Outcome::Unreachable, "{turns:#?}");
+    assert!(turns[0].notes.contains(&"couldn't reach Gemini; said so"));
+    assert!(out.flushes().is_empty(), "what was received still played");
+    assert_eq!(out.played(), received + LINE, "then the line, once");
+}

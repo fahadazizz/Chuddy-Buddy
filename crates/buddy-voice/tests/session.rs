@@ -712,3 +712,272 @@ async fn closing_during_a_hanging_connect_is_prompt() {
         t.elapsed()
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_by_buddy_mid_turn_is_recovered_like_a_network_drop() {
+    let fake = Fake::start().await;
+    let mut cfg = fake.config(Mode::Always);
+    cfg.backoff = vec![Duration::from_millis(100)];
+    cfg.replay_after = Duration::from_millis(300);
+    let mut s = Session::start(cfg);
+    until(&mut s, Duration::from_secs(5), |e| {
+        matches!(e, Event::Connected { .. })
+    })
+    .await;
+    remember(&mut s, "plum").await;
+    // A turn whose answer has not arrived when the cut comes.
+    fake.st().no_answers = true;
+    s.activity_start();
+    for _ in 0..25 {
+        s.audio(vec![7u8; 640]);
+    }
+    s.activity_end();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    fake.st().no_answers = false;
+    s.cut();
+    let ev = until(&mut s, Duration::from_secs(5), |e| {
+        *e == Event::TurnComplete
+    })
+    .await;
+    let lost = ev.iter().position(|e| *e == Event::TurnLost);
+    let back = ev
+        .iter()
+        .position(|e| matches!(e, Event::Connected { resumed: true, .. }));
+    // This server's resumed session doesn't go on with the turn: after
+    // `replay_after` it is reported lost and asked again.
+    assert!(
+        lost.is_some() && back.is_some() && back < lost,
+        "the connection resumed, then the turn was reported lost: {ev:?}"
+    );
+    assert!(
+        ev.contains(&Event::Said("heard 16000 bytes".into())),
+        "asked again and answered: {ev:?}"
+    );
+    assert!(
+        !ev.iter()
+            .any(|e| matches!(e, Event::ContextLost | Event::Lost(_))),
+        "{ev:?}"
+    );
+    assert_eq!(word(&mut s).await, "plum");
+    assert_eq!(fake.st().connections, 2);
+    s.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_with_no_connection_open_does_nothing() {
+    let fake = Fake::start().await;
+    let s = Session::start(fake.config(LONG));
+    // On demand, nothing sent: no connection to cut, none opened.
+    s.cut();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(fake.st().connections, 0);
+    s.close().await;
+}
+
+/// One push-to-talk turn of `frames` 20 ms frames.
+fn ptt_turn(s: &Session, frames: usize) {
+    s.activity_start();
+    for _ in 0..frames {
+        s.audio(vec![7u8; 640]);
+    }
+    s.activity_end();
+}
+
+/// As on real Gemini: the session holds a finished turn, so after a drop
+/// mid-answer the resumed connection goes on with the answer by itself;
+/// sending the turn again would have it asked twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drop_mid_answer_goes_on_without_asking_again() {
+    let fake = Fake::start().await;
+    {
+        let mut st = fake.st();
+        st.like_gemini = true;
+        st.spoken_pieces = 20; // a 2 s answer
+    }
+    let mut cfg = fake.config(Mode::Always);
+    cfg.backoff = vec![Duration::from_millis(100)];
+    cfg.push_to_talk = true;
+    let mut s = Session::start(cfg);
+    until(&mut s, Duration::from_secs(5), |e| {
+        matches!(e, Event::Connected { .. })
+    })
+    .await;
+    remember(&mut s, "pear").await;
+    ptt_turn(&s, 25);
+    // Three pieces of the answer arrive, then the connection drops.
+    let pieces = std::cell::Cell::new(0);
+    until(&mut s, Duration::from_secs(5), |e| {
+        if matches!(e, Event::Audio(_)) {
+            pieces.set(pieces.get() + 1);
+        }
+        pieces.get() == 3
+    })
+    .await;
+    fake.send(Ctl::Drop);
+    let ev = until(&mut s, Duration::from_secs(5), |e| {
+        *e == Event::TurnComplete
+    })
+    .await;
+    assert!(
+        !ev.contains(&Event::TurnLost),
+        "not lost: Gemini goes on: {ev:?}"
+    );
+    let back = ev
+        .iter()
+        .position(|e| matches!(e, Event::Connected { resumed: true, .. }))
+        .expect("resumed");
+    assert!(
+        ev[back..].iter().any(|e| matches!(e, Event::Audio(_))),
+        "the rest of the answer came on the new connection: {ev:?}"
+    );
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, Event::Said(t) if t.ends_with("(went on)")))
+    );
+    {
+        let st = fake.st();
+        assert_eq!(st.resumed_answers, 1);
+        assert!(
+            st.order[1].is_empty(),
+            "nothing sent again: {:?}",
+            st.order[1]
+        );
+        assert_eq!(st.interruptions, 0);
+    }
+    assert_eq!(word(&mut s).await, "pear");
+    s.close().await;
+}
+
+/// The session holds the turn (a handle came after its end) but the
+/// resumed connection never goes on with it: after `replay_after` the turn
+/// is sent again and answered, and the agent is told the first answer is
+/// gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_turn_gemini_does_not_go_on_with_is_asked_again() {
+    let fake = Fake::start().await;
+    {
+        let mut st = fake.st();
+        st.like_gemini = true;
+        st.no_answers = true;
+    }
+    let mut cfg = fake.config(Mode::Always);
+    cfg.backoff = vec![Duration::from_millis(100)];
+    cfg.push_to_talk = true;
+    cfg.replay_after = Duration::from_millis(300);
+    let mut s = Session::start(cfg);
+    until(&mut s, Duration::from_secs(5), |e| {
+        matches!(e, Event::Connected { .. })
+    })
+    .await;
+    ptt_turn(&s, 25);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    fake.st().no_answers = false;
+    fake.send(Ctl::Drop);
+    until(&mut s, Duration::from_secs(5), |e| {
+        matches!(e, Event::Connected { resumed: true, .. })
+    })
+    .await;
+    let back = Instant::now();
+    let ev = until(&mut s, Duration::from_secs(5), |e| {
+        *e == Event::TurnComplete
+    })
+    .await;
+    let waited = back.elapsed();
+    assert!(ev.contains(&Event::TurnLost), "{ev:?}");
+    assert!(
+        ev.contains(&Event::Said("heard 16000 bytes".into())),
+        "{ev:?}"
+    );
+    assert!(
+        waited >= Duration::from_millis(300),
+        "asked again only after the wait: {waited:?}"
+    );
+    assert_eq!(fake.st().order[1], ["start", "audio", "end"]);
+    s.close().await;
+}
+
+/// While a tool call Gemini made is unanswered, its silence on the
+/// resumed connection is a wait, not a lost turn: nothing is sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_turn_waiting_on_a_tool_is_not_asked_again() {
+    let fake = Fake::start().await;
+    {
+        let mut st = fake.st();
+        st.like_gemini = true;
+        st.spoken_pieces = 5;
+        st.call_tool = Some("slow".into());
+    }
+    let mut cfg = fake.config(Mode::Always);
+    cfg.backoff = vec![Duration::from_millis(100)];
+    cfg.push_to_talk = true;
+    cfg.replay_after = Duration::from_millis(300);
+    let mut s = Session::start(cfg);
+    until(&mut s, Duration::from_secs(5), |e| {
+        matches!(e, Event::Connected { .. })
+    })
+    .await;
+    ptt_turn(&s, 25);
+    until(&mut s, Duration::from_secs(5), |e| {
+        matches!(e, Event::ToolCall(_))
+    })
+    .await;
+    fake.send(Ctl::Drop);
+    until(&mut s, Duration::from_secs(5), |e| {
+        matches!(e, Event::Connected { resumed: true, .. })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(fake.st().order[1].is_empty(), "{:?}", fake.st().order[1]);
+    s.close().await;
+}
+
+/// The session held the turn, but the server won't resume it: the fresh
+/// session never had the turn, so it is reported lost and asked again at
+/// once, without waiting for an answer that cannot come.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_turn_on_a_session_that_cannot_resume_is_asked_again_at_once() {
+    let fake = Fake::start().await;
+    {
+        let mut st = fake.st();
+        st.like_gemini = true;
+        st.no_answers = true;
+    }
+    let mut cfg = fake.config(Mode::Always);
+    cfg.backoff = vec![Duration::from_millis(100)];
+    cfg.push_to_talk = true;
+    cfg.replay_after = Duration::from_secs(10);
+    let mut s = Session::start(cfg);
+    until(&mut s, Duration::from_secs(5), |e| {
+        matches!(e, Event::Connected { .. })
+    })
+    .await;
+    ptt_turn(&s, 25);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    {
+        let mut st = fake.st();
+        st.no_answers = false;
+        st.refuse_handles = true;
+    }
+    fake.send(Ctl::Drop);
+    let start = Instant::now();
+    let ev = until(&mut s, Duration::from_secs(5), |e| {
+        *e == Event::TurnComplete
+    })
+    .await;
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "not after replay_after: {:?}",
+        start.elapsed()
+    );
+    let fresh = ev
+        .iter()
+        .position(|e| matches!(e, Event::Connected { resumed: false, .. }));
+    let lost = ev.iter().position(|e| *e == Event::TurnLost);
+    assert!(ev.contains(&Event::ContextLost), "{ev:?}");
+    assert!(fresh.is_some() && lost.is_some() && fresh < lost, "{ev:?}");
+    assert!(
+        ev.contains(&Event::Said("heard 16000 bytes".into())),
+        "{ev:?}"
+    );
+    s.close().await;
+}
