@@ -3,12 +3,16 @@
 #![forbid(unsafe_code)]
 
 mod accept;
+mod bench;
+mod brain_probe;
 mod helper;
 mod logging;
 mod see;
 mod talk;
+mod task;
 mod transcript;
 mod voice;
+mod voice_task;
 mod watch;
 
 use std::path::{Path, PathBuf};
@@ -79,6 +83,17 @@ enum Command {
         #[command(subcommand)]
         action: VoiceAction,
     },
+    /// Do a task on this PC (M4): Buddy works through your apps until the
+    /// goal is met, asking first before anything that can't be undone.
+    Task {
+        #[command(subcommand)]
+        action: TaskAction,
+    },
+    /// The task brain (M4): measure the free candidates on saved test looks.
+    Brain {
+        #[command(subcommand)]
+        action: BrainAction,
+    },
     /// Buddy's copy for administrator windows: Buddy starts it, with the
     /// person's approval, for one task. Not for people to run.
     #[command(hide = true)]
@@ -125,6 +140,55 @@ enum MicArg {
     Communications,
     Speech,
     Unprocessed,
+}
+
+#[derive(Debug, Subcommand)]
+enum TaskAction {
+    /// One goal, typed: e.g. buddy task run "work out 12 times 7 in Calculator".
+    Run {
+        goal: String,
+        /// The brain: live:<model> or an Interactions model ID.
+        #[arg(long, default_value = "live:gemini-4-live")]
+        brain: String,
+        /// Send the numbered screenshot of the window with each step.
+        #[arg(long)]
+        images: bool,
+        /// Answer yes when Buddy asks before an action that can't be undone
+        /// (the default is no).
+        #[arg(long)]
+        yes: bool,
+        /// Answers to Buddy's questions, in order.
+        #[arg(long = "answer")]
+        answers: Vec<String>,
+    },
+    /// The M4 benchmark: tasks on test apps and pages, each checked against
+    /// truth read apart from Buddy. Opens and closes windows on this PC.
+    Bench {
+        #[arg(long, default_value = "live:gemini-4-live")]
+        brain: String,
+        /// Run the held-out tasks (kept apart until the end) instead.
+        #[arg(long)]
+        held_out: bool,
+        /// Only tasks whose id contains this.
+        #[arg(long)]
+        only: Option<String>,
+        #[arg(long)]
+        images: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BrainAction {
+    /// The same first planning step on each brain, from looks saved off test
+    /// apps by the real_apps test; nothing is acted on.
+    Probe {
+        /// Folder of saved looks (calculator, explorer, winforms).
+        #[arg(long, value_name = "DIR", default_value = "target/tmp/real_apps")]
+        looks: PathBuf,
+        /// Brains to try: an Interactions model ID, or live:<model>.
+        #[arg(long, num_args = 1.., default_values_t = ["gemini-3.8-flash".to_string(), "gemini-4-hydrogen".to_string(), "live:gemini-4-live".to_string(), "live-turn:gemini-4-live".to_string()])]
+        brains: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -302,6 +366,51 @@ fn main() -> ExitCode {
             KeyAction::Set { service } => voice::key_set(service),
             KeyAction::Status { service } => voice::key_status(service),
             KeyAction::Delete { service } => voice::key_delete(service),
+        },
+        Command::Task {
+            action:
+                TaskAction::Run {
+                    goal,
+                    brain,
+                    images,
+                    yes,
+                    answers,
+                },
+        } => {
+            let private = match Config::load(&config_path) {
+                Ok(c) => c.privacy.private,
+                Err(ConfigError::NotFound(_)) => Vec::new(),
+                Err(e) => return fail(exit::BAD_CONFIG, &e),
+            };
+            match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
+                Ok(usage) => task::run(&goal, &brain, images, yes, answers, &private, &usage),
+                Err(e) => fail(exit::OTHER, &e),
+            }
+        }
+        Command::Task {
+            action:
+                TaskAction::Bench {
+                    brain,
+                    held_out,
+                    only,
+                    images,
+                },
+        } => {
+            let private = match Config::load(&config_path) {
+                Ok(c) => c.privacy.private,
+                Err(ConfigError::NotFound(_)) => Vec::new(),
+                Err(e) => return fail(exit::BAD_CONFIG, &e),
+            };
+            match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
+                Ok(usage) => bench::run(&brain, held_out, only, images, &private, &usage),
+                Err(e) => fail(exit::OTHER, &e),
+            }
+        }
+        Command::Brain {
+            action: BrainAction::Probe { looks, brains },
+        } => match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
+            Ok(usage) => brain_probe::probe(&looks, &brains, &usage),
+            Err(e) => fail(exit::OTHER, &e),
         },
         Command::Voice { action } => {
             let config = match Config::load(&config_path) {
@@ -636,6 +745,12 @@ fn start_voice(config: &Config, supervisor: &Arc<Supervisor>) -> Option<talk::Ru
         Some(supervisor.clone()),
         talk::Ears::Real,
         None,
+        Some(voice_task::TaskSetup {
+            model: config.voice.model.clone(),
+            key: key.expose().to_owned(),
+            usage_file: usage.clone(),
+            private: config.privacy.private.clone(),
+        }),
     ) {
         Ok(v) => Some(v),
         Err(e) => {

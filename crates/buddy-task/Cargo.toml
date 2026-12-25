@@ -1,0 +1,25 @@
+[package]
+name = "buddy-task"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+buddy-core = { version = "0.1.0", path = "../buddy-core" }
+buddy-see = { version = "0.1.0", path = "../buddy-see" }
+buddy-voice = { version = "0.1.0", path = "../buddy-voice" }
+buddy-win = { version = "0.1.0", path = "../buddy-win" }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.55.0", features = ["time", "macros", "rt", "sync"] }
+tracing = "0.1.45"
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time", "sync", "test-util"] }
+
+[lints]
+workspace = true

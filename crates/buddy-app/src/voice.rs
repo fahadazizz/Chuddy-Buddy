@@ -98,7 +98,7 @@ pub fn stored_key() -> Option<secret::Secret> {
     }
 }
 
-fn key_and_runtime() -> Option<(secret::Secret, tokio::runtime::Runtime)> {
+pub fn key_and_runtime() -> Option<(secret::Secret, tokio::runtime::Runtime)> {
     let key = stored_key()?;
     match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -127,7 +127,7 @@ pub fn probe(model: &str, usage_file: &Path, play: bool, non_blocking: bool) -> 
     };
     println!("Probing {model} (one connection: a short spoken reply, then four tool checks)...");
     // Buddy's own tools, declared; the probe answers calls itself and runs none.
-    let tools = crate::talk::tools(|| {});
+    let tools = crate::talk::tools(|| {}, None);
     match rt.block_on(buddy_voice::probe(model, key.expose(), usage_file, &tools)) {
         Ok(r) => {
             let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;

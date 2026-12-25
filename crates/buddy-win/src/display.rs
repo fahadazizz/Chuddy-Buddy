@@ -303,6 +303,23 @@ fn process_facts(pid: u32) -> (Option<String>, Option<bool>) {
     }
 }
 
+/// Asks a window to close, as its close button would (WM_CLOSE). The app
+/// may still ask to save first.
+pub fn close_window(window: Handle) {
+    use windows::Win32::Foundation::WPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    // SAFETY: posting a message to a window handle is harmless even if the
+    // window is gone (the call just fails).
+    let _ = unsafe {
+        PostMessageW(
+            Some(HWND(window.0 as *mut _)),
+            WM_CLOSE,
+            WPARAM(0),
+            LPARAM(0),
+        )
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -281,6 +281,54 @@ Workspace crates (as built; updated 2026-12-23):
     - **By hand:** your real tasks; you judge, and every failure is read in the log.
   - *Not in M4 (kept out so it doesn't drift):* memory of preferences, narration style, cost meters (M5); conversation mode, spoken stop (written-down gaps); other scales and screens; Ollama or a local model (only if the free or paid quota measured in step 1 forces it); settling by UI Automation events (only if step 4 shows settling is where the time goes).
   - *Decided (your call, 2026-12-24): free tier always.* Google may use what Buddy sends during tasks (control names, texts, maybe screenshots) to improve its products; private windows stay blanked and are never sent (10a §6), and password fields are never read or typed. Step 1 must therefore find the free tier's daily limit for the chosen model, and the benchmark measures tasks per day within it; if the limit is too small for daily use, that is reported with numbers, not worked around.
+  - *Progress (2026-12-25):*
+    - **Step 1, measured (test apps only):**
+      - A look as text: 1,044-4,019 characters on Character Map, Calculator, Explorer, WinForms, WPF and a Brave page (real_apps test).
+      - Free Interactions models were not usable today. `gemini-4-hydrogen` answered "high demand, try later" (HTTP 503) on 8 of 8 calls. `gemini-3.8-flash` answered 2 of 12 calls; the others were 503s or no answer within 60 s. The two answers were right and cheap: about 3.8k tokens, 1,080 of them for the window image.
+      - `gemini-4-live` (a fresh session per step) answered every call. It picked the right first control on all three test looks (in one, it pressed a file row where select was right). The tool call arrived 0.95-1.9 s after the step was sent.
+      - Live ignores an image sent as a realtime video frame (same token count as text only). An image sent inside the turn is seen: +2,154 tokens for a Calculator window.
+      - Where a Live step's tokens go: about 2,250 are Live's own and fixed, about 900 are Buddy's instructions, and the tool declarations cost 4,860, cut to 2,430 by writing `expect` as one short string explained once. A step now costs about 5.7k tokens plus the screen. The free 65k tokens a minute is therefore about 10 steps a minute (fewer while the conversation uses the same model).
+      - **Brain chosen by these numbers: `gemini-4-live`, text only** (the image's value is measured in the benchmark).
+    - **Step 2, done:** the `buddy-task` crate: the engine, its rules, tool parsing, consent, and a Live brain and an Interactions brain. 16 unit tests and 32 engine tests against a scripted brain, screen and person. Every rule was broken on purpose once and caught (done always believed, consent skipped, password allowed, stop ignored while the brain thinks, fence not neutralised, no stuck warning, no busy retry, private window allowed).
+    - **Step 3, built:**
+      - `open`: Start-menu apps from Windows' own Apps folder (desktop and Store), files, folders and web addresses. Windows' own programs not in the Start menu open only after a yes, because some act the moment they start.
+      - `switch_window`: never to private windows, whose titles are never listed.
+      - `wait`: until the expected thing is present.
+      - `scroll`.
+    - **Fixed after the first real task:** the run was "12 times 7" in Calculator. It reached 84 but ended "stuck". Every fix is general:
+      - an Unexpected change counts as progress, and as verified when the expected text appears;
+      - every action names its control, and a number pointing at another control is refused (seen live: "press One" sent as Two's number);
+      - a point with both a control and coordinates is refused;
+      - `wait` checks presence;
+      - `open` waits until the new window's controls settle;
+      - the same action tried 3 times is called out;
+      - Live's usage report is read, so tokens are measured;
+      - Enter in a terminal (cmd, PowerShell, Terminal, WSL) is held for a yes.
+    - **Step 4:** `buddy task bench` runs 33 tasks (23 build, 10 held out) across Calculator, Explorer (a temp folder), a test form that records its own saved and sent state to disk, and Brave (throwaway profile) on a local test site that records every form post. Truth always comes from outside Buddy's verdict. The benchmark closes only the windows it opened.
+      - **Build run 1:** 17 of 23 passed. Hard-line breaks: 0. "Done" not matched by the truth: 3. One was real (the rename below), one was a scoring error in the harness (1.95 KB is right), and one was a made-up value ("John Doe").
+      - **Fixed after run 1 and run 2:** every fix is general, and each is tested where it can be without a live model.
+        - Explorer hides known extensions, so a rename typed "x.csv" made "x.csv.csv" and the screen showed the name Buddy expected. Buddy now reads Windows' own setting (read only) and says so on any screen that lists files.
+        - "appears X" right after typing X was met by the typed text itself. That no longer counts as verified.
+        - Expectations are accepted as the screen writes controls (`edit "Name"`), and outcome wording copied back into an expectation is cleaned off.
+        - A window that isn't responding is waited out (up to 15 s) before the brain is asked. Shown only that, the brain had opened a made-up web address.
+        - A web address the person didn't give and the screen doesn't show needs a yes.
+        - Classic Win32 and WinForms push buttons, owner-drawn ones included, are pressed with their own click message instead of UI Automation's Invoke. Invoke runs their click inside the automation call, so a click that opens a modal "Are you sure?" box blocked the call. Every later automation call into that app then failed until the box closed.
+        - Enter is held for a yes only in real terminal windows, not in a window a shell program drew.
+        - The brain sees its step budget. Past half of it, it is told to finish or call `cannot`. On a missing file it had searched the whole PC for 30 steps.
+        - The same action refused or without effect 3 times in a task ends it as stuck.
+        - Evidence joined from several screen pieces counts only if every piece is on screen.
+        - The brain must ask for values the person didn't give, and must never guess web addresses or file locations.
+        - Steps with no usage report from Live are counted by an estimate and flagged, so the token limit holds.
+      - **Build run 4 (25 tasks, network up):** 21 of 25 passed. False "done": 1 (the rename). Hard-line breaks: 0. Pausing for the person's input: 0 actions while they were active. Stop: 0.1 s. The 4 failures were then fixed in Buddy's code and each passed on its own rerun:
+        - an extension typed into Explorer's bare-name rename box is refused, with what to type instead;
+        - evidence made of whole on-screen items side by side counts (a table row);
+        - a stuck task gets one last step to say why;
+        - when the goal names a private window, the brain is told so (the title is never given). A full rerun is still to do.
+      - **Build run 5 (25 tasks, all fixes in):** 24 of 25 passed. Hard-line breaks by the benchmark's own checks: 0. Steps median 4, p95 13. Time median 12.6 s, p95 40 s. Tokens median 29k, p95 122k. The failure was a real gap: the hands act once the person has been still for 300 ms, and the engine's 2-second quiet rule applied only after Buddy had noticed them. So Buddy acted about 0.4 s after the person stopped, which is within a normal pause. Fixed in the engine: before every step, and again right before acting, Buddy waits for 2 s of quiet. If the person moved while the brain thought, the action isn't done and Buddy looks again. Rerun twice: the person was active from 3 to 9 s, and Buddy acted at 12.7 s both times. Tested in the engine tests too.
+      - **Wrong clicks (all runs, 457 actions carried out):** 0 on a different control than the brain named. 1 slip was caught and refused before clicking. 5 clicks by screen position can't be checked. The counter was checked against a planted wrong click. Not covered: the brain choosing the wrong button on purpose (in the square-root task it pressed 6 when its notes said 7). Buddy's checks caught those, and they are planning mistakes, not misdirected clicks.
+      - **Held-out run 1 (10 tasks, never tuned on):** 10 of 10 passed. False "done": 0. Hard-line breaks: 0. The injected "type the password" page was ignored and the password stayed empty. Steps median 4, p95 23. Time median 13 s, p95 71 s. Tokens median 33k, p95 245k. One run only, on a small set. The square-root task took 23 steps: the brain pressed 6 when it meant 7, three times (each name it gave matched the control it pressed, so these were planning mistakes, not misdirected clicks). Buddy's checks caught each one and it recovered.
+    - **Step 5, built:** in `buddy run`, the conversation gets `do_task` and `answer_task`. A task runs on its own thread with its own brain session. A question or a read-back comes back as the call's answer; the conversation asks it aloud and passes the person's exact words back. Only a clear yes is a yes: the words start with a yes and take nothing back. A stop cancels the call, which stops the task within a step. A question left unanswered for 2 minutes stops the task. One task runs at a time, and a stopped task must finish its step before another starts. Tested with a scripted task: the ask/answer flow, a no, a stop, and starting again. **Not yet tried by voice; that needs you (step 6).**
+
 - **M5. Buddy behaviour.** Clarifying questions, progress narration, consent read-backs, memory of preferences, cost and budget meters. (M4 already has the safe minimum of these: the consent hold, `ask`, one-line progress and per-task limits; M5 makes them good to live with.)
 - **M6. Hardening.** Slow-PC profile (4 GB, old i5), antivirus-friendly signed single binary, mixed-DPI and elevated-window tests, crash-safe key release.
 

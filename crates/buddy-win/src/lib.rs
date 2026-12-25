@@ -2,6 +2,7 @@
 //! place and each block states why it is sound.
 
 pub mod act;
+pub mod apps;
 pub mod audio;
 pub mod capture;
 pub mod clock;
@@ -10,6 +11,7 @@ pub mod display;
 pub mod elevate;
 pub mod halt;
 pub mod hotkey;
+pub mod http;
 pub mod input;
 pub mod ocr;
 pub mod pointer;

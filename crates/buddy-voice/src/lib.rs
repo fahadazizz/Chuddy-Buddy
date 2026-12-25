@@ -23,6 +23,8 @@ pub use session::{Event, Mode, Session, SessionConfig};
 const CONNECT_WITHIN: Duration = Duration::from_secs(15);
 const SETUP_WITHIN: Duration = Duration::from_secs(15);
 const REPLY_WITHIN: Duration = Duration::from_secs(30);
+/// How long a brain step waits after its tool call for the usage report.
+const USAGE_GRACE: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, thiserror::Error)]
 pub enum VoiceError {
@@ -451,6 +453,25 @@ async fn next(
     doing: &'static str,
     key: &str,
 ) -> Result<ServerMessage, VoiceError> {
+    let bytes = next_bytes(ws, within, doing, key).await?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        VoiceError::Protocol(format!(
+            "{e}: {}",
+            redact(
+                &String::from_utf8_lossy(&bytes[..bytes.len().min(200)]),
+                key
+            )
+        ))
+    })
+}
+
+/// The next message's bytes, whatever it holds.
+async fn next_bytes(
+    ws: &mut Socket,
+    within: Duration,
+    doing: &'static str,
+    key: &str,
+) -> Result<Vec<u8>, VoiceError> {
     loop {
         let frame = tokio::time::timeout(within, ws.next())
             .await
@@ -479,16 +500,188 @@ async fn next(
             }
             Some(Ok(_)) => continue, // ping/pong
         };
-        return serde_json::from_slice(&bytes).map_err(|e| {
-            VoiceError::Protocol(format!(
-                "{e}: {}",
-                redact(
-                    &String::from_utf8_lossy(&bytes[..bytes.len().min(200)]),
-                    key
-                )
-            ))
-        });
+        return Ok(bytes);
     }
+}
+
+/// One planning step on a Live model, measured for M4 (PLAN.md, M4 step 1):
+/// the brain's instructions and tools at setup, then optionally a screenshot
+/// as a video frame, then the step's text; waits for a tool call or the end
+/// of the turn. Nothing is run: the call is only recorded.
+#[derive(Debug, Default)]
+pub struct BrainStep {
+    pub setup: Duration,
+    /// From sending the text to the first tool call.
+    pub call_after: Option<Duration>,
+    /// From sending the text to the end of the turn (or the call, if it
+    /// came first and the turn didn't end).
+    pub done_after: Duration,
+    pub calls: Vec<protocol::FunctionCall>,
+    /// What it said aloud instead of (or as well as) calling, transcribed.
+    pub said: String,
+    pub audio_bytes: usize,
+    /// The last usage report, as Gemini sent it.
+    pub usage: Option<Value>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_brain_step(
+    model: &str,
+    key: &str,
+    usage_file: &Path,
+    system: &str,
+    tools: Vec<Value>,
+    text: &str,
+    image: Option<(&str, &[u8])>,
+    modality: &str,
+    in_turn: bool,
+    stop_at_call: bool,
+) -> Result<BrainStep, VoiceError> {
+    use base64::Engine as _;
+    let url = format!("{}?key={key}", protocol::ENDPOINT);
+    let (mut ws, _) = tokio::time::timeout(CONNECT_WITHIN, tokio_tungstenite::connect_async(url))
+        .await
+        .map_err(|_| VoiceError::Timeout(CONNECT_WITHIN, "connecting"))?
+        .map_err(|e| VoiceError::Connect(redact(&e.to_string(), key)))?;
+    if let Err(e) = usage::count_request(usage_file, model) {
+        tracing::warn!("could not record today's request count: {e}");
+    }
+    let mut setup = serde_json::json!({"setup": {
+        "model": format!("models/{model}"),
+        "generationConfig": {"responseModalities": [modality]},
+        "systemInstruction": {"parts": [{"text": system}]},
+        "tools": [{"functionDeclarations": tools}],
+    }});
+    if modality == "AUDIO" {
+        setup["setup"]["outputAudioTranscription"] = serde_json::json!({});
+    }
+    let send = |v: Value| Message::text(v.to_string());
+    let mut step = BrainStep::default();
+    let t = Instant::now();
+    ws.send(send(setup))
+        .await
+        .map_err(|e| VoiceError::Connect(redact(&e.to_string(), key)))?;
+    loop {
+        let m: Value =
+            serde_json::from_slice(&next_bytes(&mut ws, SETUP_WITHIN, "setting up", key).await?)
+                .unwrap_or_default();
+        if m.get("setupComplete").is_some() {
+            break;
+        }
+    }
+    step.setup = t.elapsed();
+    let image = image.map(|(mime, bytes)| {
+        (
+            mime,
+            base64::engine::general_purpose::STANDARD.encode(bytes),
+        )
+    });
+    // `in_turn`: the image and text as one conversation turn (clientContent),
+    // instead of a video frame and realtime text (the documented way).
+    if let (Some((mime, data)), false) = (&image, in_turn) {
+        ws.send(send(
+            serde_json::json!({"realtimeInput": {"video": {"data": data, "mimeType": mime}}}),
+        ))
+        .await
+        .map_err(|e| VoiceError::Connect(redact(&e.to_string(), key)))?;
+    }
+    let t = Instant::now();
+    let message = if in_turn {
+        let mut parts = Vec::new();
+        if let Some((mime, data)) = &image {
+            parts.push(serde_json::json!({"inlineData": {"mimeType": mime, "data": data}}));
+        }
+        parts.push(serde_json::json!({"text": text}));
+        serde_json::json!({"clientContent": {"turns": [{"role": "user", "parts": parts}], "turnComplete": true}})
+    } else {
+        serde_json::json!({"realtimeInput": {"text": text}})
+    };
+    ws.send(send(message))
+        .await
+        .map_err(|e| VoiceError::Connect(redact(&e.to_string(), key)))?;
+    loop {
+        let bytes = match next_bytes(&mut ws, REPLY_WITHIN, "answering", key).await {
+            Ok(b) => b,
+            // A call came and then nothing more: the step is measured.
+            Err(VoiceError::Timeout(..)) if !step.calls.is_empty() => break,
+            Err(e) => return Err(e),
+        };
+        let m: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        if let Some(u) = m.get("usageMetadata") {
+            step.usage = Some(u.clone());
+        }
+        if let Some(calls) = m
+            .pointer("/toolCall/functionCalls")
+            .and_then(Value::as_array)
+        {
+            step.call_after.get_or_insert(t.elapsed());
+            for c in calls {
+                if let Ok(c) = serde_json::from_value(c.clone()) {
+                    step.calls.push(c);
+                }
+            }
+            // In use (`stop_at_call`) the call is all that is wanted: the
+            // connection closes at once, so no time goes on what it says.
+            if stop_at_call {
+                // The usage report comes just after the call: read for a
+                // moment more so the task's token count is measured, not
+                // guessed.
+                if step.usage.is_none() {
+                    let until = Instant::now() + USAGE_GRACE;
+                    while step.usage.is_none() {
+                        let left = until.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        match next_bytes(&mut ws, left, "reporting usage", key).await {
+                            Ok(b) => {
+                                let m: Value = serde_json::from_slice(&b).unwrap_or_default();
+                                if let Some(u) = m.get("usageMetadata") {
+                                    step.usage = Some(u.clone());
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                break;
+            }
+            // Answer it, so the turn can end the way it would in use.
+            let responses: Vec<Value> = calls
+                .iter()
+                .map(|c| serde_json::json!({"id": c["id"], "name": c["name"], "response": {"result": "recorded, not run (probe)"}}))
+                .collect();
+            ws.send(send(
+                serde_json::json!({"toolResponse": {"functionResponses": responses}}),
+            ))
+            .await
+            .map_err(|e| VoiceError::Connect(redact(&e.to_string(), key)))?;
+        }
+        if let Some(c) = m.get("serverContent") {
+            if let Some(parts) = c.pointer("/modelTurn/parts").and_then(Value::as_array) {
+                for p in parts {
+                    if let Some(d) = p.pointer("/inlineData/data").and_then(Value::as_str) {
+                        step.audio_bytes += protocol::decoded_len(d);
+                    }
+                    if let Some(w) = p.get("text").and_then(Value::as_str) {
+                        step.said.push_str(w);
+                    }
+                }
+            }
+            if let Some(w) = c
+                .pointer("/outputTranscription/text")
+                .and_then(Value::as_str)
+            {
+                step.said.push_str(w);
+            }
+            if c.get("turnComplete").and_then(Value::as_bool) == Some(true) {
+                break;
+            }
+        }
+    }
+    step.done_after = t.elapsed();
+    let _ = ws.close(None).await;
+    Ok(step)
 }
 
 #[cfg(test)]

@@ -420,6 +420,7 @@ impl Rig {
             Some(supervisor.clone()),
             Ears::Fed,
             Some(watch),
+            None,
         )?;
         let feed = running.feed();
         let played: Arc<Mutex<Timeline>> = Arc::default();

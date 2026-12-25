@@ -77,6 +77,9 @@ pub enum Method {
     Pointer,
     /// A touch gesture through Windows' synthetic touch input (touch.rs).
     Touch,
+    /// A classic push button's own click message, posted to it (see
+    /// `classic_push_button`).
+    ButtonClick,
 }
 
 /// What reading the element back after the action showed.
@@ -297,6 +300,40 @@ fn read_back(
 
 /// Runs one pattern call. A timeout means the app stopped answering while
 /// acting: the action may have happened, so it is reported, never retried.
+/// A classic push button: a control with its own window of the BUTTON
+/// class and a push style, as in Win32 and WinForms apps. Invoke on these
+/// runs the button's click inside the automation call, so a click that
+/// opens a modal box ("Are you sure?") blocks the call, and every later
+/// automation call into the app, until the box is closed (seen live: Buddy
+/// could neither see nor answer the box). Posting the button its own click
+/// message runs the click from the app's message loop, as a real click
+/// would. WPF, UWP and browser buttons have no window of their own and
+/// press asynchronously already.
+fn classic_push_button(e: &IUIAutomationElement) -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetClassNameW, GetWindowLongW};
+    // SAFETY: a property read on a live element.
+    let h = unsafe { e.CurrentNativeWindowHandle() }.ok()?;
+    if h.0.is_null() {
+        return None;
+    }
+    let hwnd = HWND(h.0);
+    let mut buf = [0u16; 128];
+    // SAFETY: the buffer outlives the call.
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]).to_lowercase();
+    if class != "button" && !class.contains(".button.") {
+        return None;
+    }
+    // SAFETY: reading a window's style.
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    // The push kinds: BS_PUSHBUTTON, BS_DEFPUSHBUTTON, BS_PUSHBOX,
+    // BS_OWNERDRAW (WinForms draws its own buttons), BS_SPLITBUTTON,
+    // BS_DEFSPLITBUTTON, BS_COMMANDLINK, BS_DEFCOMMANDLINK. Not check
+    // boxes, radio buttons or group boxes.
+    matches!(style & 0xF, 0x0 | 0x1 | 0xA | 0xB | 0xC | 0xD | 0xE | 0xF).then_some(hwnd)
+}
+
 fn call(f: impl FnOnce() -> windows::core::Result<()>) -> Result<Option<Check>, ActError> {
     match f() {
         Ok(()) => Ok(None),
@@ -361,7 +398,18 @@ fn run(
     let a = before.node.actions;
     match verb {
         Verb::Press => {
-            if a.invoke {
+            if a.invoke
+                && before.node.role == Role::Button
+                && let Some(hwnd) = classic_push_button(e)
+            {
+                use windows::Win32::Foundation::{LPARAM, WPARAM};
+                use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+                const BM_CLICK: u32 = 0x00F5;
+                // SAFETY: posting a message to a live window handle.
+                unsafe { PostMessageW(Some(hwnd), BM_CLICK, WPARAM(0), LPARAM(0)) }
+                    .map_err(classify)?;
+                Ok((Method::ButtonClick, Check::NoReadBack))
+            } else if a.invoke {
                 let p: IUIAutomationInvokePattern = pattern(e, UIA_InvokePatternId)?;
                 // SAFETY: live pattern call.
                 let check = call(|| unsafe { p.Invoke() })?.unwrap_or(Check::NoReadBack);

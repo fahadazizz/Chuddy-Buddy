@@ -27,6 +27,16 @@ pub const SYSTEM: &str = "You are Buddy, a voice assistant on the person's Windo
 Answer by speaking, briefly and plainly. You cannot see or operate the computer yet; \
 if asked to, say so in one sentence.";
 
+/// The conversation's instructions when Buddy can do tasks on the PC.
+pub const SYSTEM_WITH_HANDS: &str = "You are Buddy, a voice assistant on the person's Windows PC. \
+Answer by speaking, briefly and plainly. You can do things on the PC with do_task: when the \
+person asks for something done on the computer (open, click, type, fill in, find on screen), \
+say in a few words that you're on it and call do_task with their whole request. Never claim \
+a task is done, or describe its result, before do_task's answer says so; then tell them its \
+\"say\" in a sentence. When a task's answer has ask_the_person, ask exactly that, wait for \
+their reply, and call answer_task with their exact words; never answer it yourself. Only one \
+task runs at a time.";
+
 /// The speaker as the agent's voice.
 struct Voiced(Speaker);
 
@@ -188,7 +198,10 @@ fn offline_line(text: &str) -> Option<Arc<[u8]>> {
 
 /// The tools Buddy offers Gemini. `stop` is the one stop. M4 adds the
 /// tools that see and operate the PC here.
-pub fn tools(stop: impl Fn() + Send + Sync + 'static) -> Tools {
+pub fn tools(
+    stop: impl Fn() + Send + Sync + 'static,
+    tasks: Option<crate::voice_task::TaskSetup>,
+) -> Tools {
     let get_time = Tool::new(
         "get_time",
         "The current local date, time and time zone on the person's PC. Call it whenever \
@@ -204,7 +217,11 @@ pub fn tools(stop: impl Fn() + Send + Sync + 'static) -> Tools {
             }))
         },
     );
-    Tools::new(vec![agent::stop_tool(stop), get_time]).expect("Buddy's tools have distinct names")
+    let mut all = vec![agent::stop_tool(stop), get_time];
+    if let Some(t) = tasks {
+        all.extend(crate::voice_task::tools(t));
+    }
+    Tools::new(all).expect("Buddy's tools have distinct names")
 }
 
 /// Buddy's voice, running. Dropping it without [`Running::quit`] cuts it off.
@@ -310,6 +327,7 @@ fn stop_word(voice: &Voice, tx: &mpsc::UnboundedSender<Input>) -> Option<Arc<Sto
 /// silences Buddy and drops the answer under way, and the spoken stop word
 /// stops through it (everything Buddy is doing); without, it silences the
 /// voice. Err: why there is no voice.
+#[allow(clippy::too_many_arguments)] // each is a distinct part of the voice
 pub fn start(
     voice: &Voice,
     key: &str,
@@ -318,6 +336,7 @@ pub fn start(
     supervisor: Option<Arc<Supervisor>>,
     ears: Ears,
     watch: Option<mpsc::UnboundedSender<Note>>,
+    tasks: Option<crate::voice_task::TaskSetup>,
 ) -> Result<Running, String> {
     let (tx, rx) = mpsc::unbounded_channel::<Input>();
     let transcript = match transcripts {
@@ -416,7 +435,8 @@ pub fn start(
             }
         });
     let by_tool = stop.clone();
-    let tools = tools(move || by_tool(StopReason::Tool));
+    let hands = tasks.is_some();
+    let tools = tools(move || by_tool(StopReason::Tool), tasks);
 
     let mode = match voice.connection {
         Connection::OnDemand => Mode::OnDemand {
@@ -425,7 +445,7 @@ pub fn start(
         Connection::Always => Mode::Always,
     };
     let mut cfg = SessionConfig::new(&voice.model, key, mode);
-    cfg.system_instruction = Some(SYSTEM.into());
+    cfg.system_instruction = Some(if hands { SYSTEM_WITH_HANDS } else { SYSTEM }.into());
     cfg.language = Some(voice.language.clone());
     cfg.push_to_talk = true;
     cfg.tools = tools.declarations();
@@ -626,7 +646,16 @@ pub fn talk(voice: &Voice, key: &str, usage_file: &Path, transcripts: Option<Pat
         }
     };
     rt.block_on(async {
-        let running = match start(voice, key, usage_file, transcripts, None, Ears::Real, None) {
+        let running = match start(
+            voice,
+            key,
+            usage_file,
+            transcripts,
+            None,
+            Ears::Real,
+            None,
+            None,
+        ) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("buddy: {e}");
@@ -667,7 +696,7 @@ mod tests {
 
     #[test]
     fn buddys_tools_are_declared_together() {
-        let tools = tools(|| {});
+        let tools = tools(|| {}, None);
         let d = tools.declarations();
         let names: Vec<&str> = d[0]["functionDeclarations"]
             .as_array()

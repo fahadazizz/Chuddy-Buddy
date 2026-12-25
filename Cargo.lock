@@ -105,8 +105,10 @@ name = "buddy-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "buddy-core",
  "buddy-see",
+ "buddy-task",
  "buddy-voice",
  "buddy-win",
  "clap",
@@ -151,6 +153,23 @@ dependencies = [
  "tokio",
  "tracing",
  "windows",
+]
+
+[[package]]
+name = "buddy-task"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "buddy-core",
+ "buddy-see",
+ "buddy-voice",
+ "buddy-win",
+ "image",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
