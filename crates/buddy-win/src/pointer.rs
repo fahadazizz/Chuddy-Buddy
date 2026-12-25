@@ -188,7 +188,7 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32, at: Option<(i32, i32)>) -> INPUT {
                 mouseData: data as u32,
                 dwFlags: flags | abs,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: crate::presence::BUDDY_INPUT,
             },
         },
     }

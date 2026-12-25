@@ -356,13 +356,10 @@ pub fn parse(name: &str, args: &Value) -> Result<Call, String> {
                 Some("hover") => Gesture::Hover,
                 Some(g) => return Err(format!("`point` has no gesture `{g}`")),
             };
+            // A control given with a position too (copied from the screen
+            // text) is taken by its number: its name is checked against the
+            // `name` given, so a number meant for another control is refused.
             let at = match (num("control"), num("x"), num("y")) {
-                (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
-                    return Err(
-                        "`point` takes `control` or `x` and `y`, not both: which did you mean?"
-                            .to_string(),
-                    );
-                }
                 (Some(c), _, _) => Spot::Control(
                     u32::try_from(c).map_err(|_| "`point`: no such control".to_string())?,
                 ),
@@ -446,7 +443,7 @@ pub fn declarations() -> Vec<Value> {
     let c = json!({"type": "integer", "description": "The control's number."});
     let s = json!({"type": "string"});
     vec![
-        json!({"name": "act", "description": "Use a numbered control as its app intends.",
+        json!({"name": "act", "description": "Use a numbered control as its app intends. press does what one click does: a list item is selected, not opened (to open one, double-click it with point, or use open).",
             "parameters": {"type": "object", "properties": {"control": c, "name": m,
                 "verb": {"type": "string", "enum": ["press", "toggle", "select", "expand", "collapse", "focus", "scroll_into_view", "set_text"]},
                 "text": {"type": "string", "description": "For set_text: the whole new value."},
@@ -454,7 +451,7 @@ pub fn declarations() -> Vec<Value> {
         json!({"name": "type_text", "description": "Type at the caret of a numbered field; a final new line presses Enter.",
             "parameters": {"type": "object", "properties": {"control": c, "name": m, "text": s, "expect": e, "note": n},
                 "required": ["control", "name", "text", "expect"]}}),
-        json!({"name": "keys", "description": "Press keys in the front window, e.g. \"ctrl+s\", \"enter\", \"f2\".",
+        json!({"name": "keys", "description": "Press keys in the front window: one (\"ctrl+s\", \"enter\") or several in turn, space-separated (\"2 4 0\").",
             "parameters": {"type": "object", "properties": {"keys": s, "expect": e, "note": n}, "required": ["keys", "expect"]}}),
         json!({"name": "point", "description": "Mouse gesture on a control, or at x,y (0-1000 across and down the window). Last resort.",
             "parameters": {"type": "object", "properties": {"control": c, "name": m,
@@ -616,6 +613,26 @@ mod tests {
             parse("done", &json!({"summary": "ok"}))
                 .unwrap_err()
                 .contains("evidence")
+        );
+    }
+
+    #[test]
+    fn a_point_with_a_control_and_a_position_goes_by_the_control() {
+        let a = parse(
+            "point",
+            &json!({"control": 45, "name": "Archive", "x": 473, "y": 171, "gesture": "double_click"}),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                a.action,
+                Action::Point {
+                    at: Spot::Control(45),
+                    gesture: Gesture::DoubleClick,
+                    ..
+                }
+            ),
+            "{a:?}"
         );
     }
 

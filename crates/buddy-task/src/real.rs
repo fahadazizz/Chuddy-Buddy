@@ -3,6 +3,7 @@
 //! hands' own checks (presence, privacy, administrator windows, hung apps,
 //! the stop line) and comes back with their verified outcome.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use buddy_see::gesture::{Gesture as G, Target};
@@ -23,6 +24,11 @@ pub struct RealWorld {
     last: Option<Observation>,
     apps: Option<Vec<buddy_win::apps::App>>,
     goal: String,
+    /// The windows open after the last action, and the program it acted in:
+    /// a window of another program that shows up later (an app slow to
+    /// start) is said at the next look. None after `open`, which opens
+    /// windows on purpose.
+    after_action: Option<(HashSet<isize>, String)>,
 }
 
 impl std::fmt::Debug for RealWorld {
@@ -44,7 +50,33 @@ impl RealWorld {
             last: None,
             apps: None,
             goal: String::new(),
+            after_action: None,
         }
+    }
+
+    /// Windows of programs other than `program` (the one acted in) that are
+    /// open now and not in `had`, as lines for the brain (private ones
+    /// without their title). By program, not process: one app's dialogs can
+    /// come from another of its processes (Explorer's do).
+    fn opened_elsewhere(&self, had: &HashSet<isize>, program: &str) -> Vec<String> {
+        buddy_win::display::app_windows()
+            .into_iter()
+            .filter(|w| {
+                !had.contains(&w.handle.0)
+                    && !w
+                        .process
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(program))
+            })
+            .map(|w| {
+                let program = w.process.clone().unwrap_or_else(|| "a program".into());
+                if self.eyes.is_private(&w) {
+                    format!("a private window of {program}")
+                } else {
+                    format!("{program} \"{}\"", w.title)
+                }
+            })
+            .collect()
     }
 
     fn options() -> Options {
@@ -183,6 +215,9 @@ pub fn outcome_line(o: &Outcome) -> String {
         if !c.text_gone.is_empty() {
             parts.push(format!("text gone: {}", c.text_gone.join(" | ")));
         }
+        if c.clipboard {
+            parts.push("the clipboard changed (something was cut or copied)".into());
+        }
         let s = parts.join("; ");
         if s.chars().count() > 600 {
             format!("{}…", s.chars().take(600).collect::<String>())
@@ -242,6 +277,17 @@ impl World for RealWorld {
                 .map(|w| buddy_win::display::window_info(w.handle));
             let others = self.others(front.as_ref());
             let mut v = view_of(&obs, &others, self.images);
+            if let Some((had, program)) = self.after_action.take() {
+                let opened = self.opened_elsewhere(&had, &program);
+                if !opened.is_empty() {
+                    v.notes.push(format!(
+                        "After your last action, a window of another program opened: {}. If the \
+                         goal didn't ask for it, your action opened it by mistake: say so, and don't \
+                         act in it.",
+                        opened.join(", ")
+                    ));
+                }
+            }
             let private: Vec<buddy_win::WindowInfo> = buddy_win::display::app_windows()
                 .into_iter()
                 .filter(|w| front.as_ref().is_none_or(|f| f.handle != w.handle))
@@ -279,8 +325,36 @@ impl World for RealWorld {
             let Some(before) = self.last.take() else {
                 return refused("there is no current look to act on");
             };
-            let p = self.perform_on(&before, action).await;
+            // Acting in one window must not open another program (pressing a
+            // file opens it; seen live): any such window is said, and the
+            // step is not counted as verified.
+            let program = before
+                .window
+                .as_ref()
+                .and_then(|w| buddy_win::display::window_info(w.handle).process)
+                .unwrap_or_default();
+            let opens = matches!(action, Action::Open { .. });
+            let had: HashSet<isize> = buddy_win::display::app_windows()
+                .iter()
+                .map(|w| w.handle.0)
+                .collect();
+            let mut p = self.perform_on(&before, action).await;
             self.last = Some(before);
+            if opens {
+                self.after_action = None;
+                return p;
+            }
+            let opened = self.opened_elsewhere(&had, &program);
+            if !opened.is_empty() {
+                p = opened_another_program(p, &opened);
+            }
+            self.after_action = Some((
+                buddy_win::display::app_windows()
+                    .iter()
+                    .map(|w| w.handle.0)
+                    .collect(),
+                program,
+            ));
             p
         })
     }
@@ -371,6 +445,27 @@ fn echo_only(action: &Action, r: Report) -> Performed {
             outcome_line(&outcome)
         ),
         outcome,
+    }
+}
+
+/// The step's result when it opened a window of another program: never
+/// counted as verified, and said.
+fn opened_another_program(p: Performed, opened: &[String]) -> Performed {
+    let wanted = "only the window acted in to change".to_string();
+    let outcome = match p.outcome {
+        Outcome::Verified { changes, .. } | Outcome::Happened { changes } => {
+            Outcome::Unexpected { wanted, changes }
+        }
+        o => o,
+    };
+    Performed {
+        outcome,
+        summary: format!(
+            "{} It also opened a window of another program: {}. If the goal didn't ask for that, \
+             it was a mistake: say so, and don't act in that window.",
+            p.summary,
+            opened.join(", ")
+        ),
     }
 }
 
@@ -845,7 +940,33 @@ fn windows_program(name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{extension, names_window};
+
+    #[test]
+    fn a_step_that_opens_another_program_is_never_verified() {
+        let p = Performed {
+            outcome: Outcome::Verified {
+                how: "x".into(),
+                changes: Changes::default(),
+            },
+            summary: "Selected beta-budget.".into(),
+        };
+        let p = opened_another_program(p, &["Code.exe \"beta-budget.csv\"".into()]);
+        assert!(
+            matches!(p.outcome, Outcome::Unexpected { .. }),
+            "{:?}",
+            p.outcome
+        );
+        assert!(p.summary.contains("Code.exe"), "{}", p.summary);
+        let r = Performed {
+            outcome: Outcome::Refused {
+                reason: "no".into(),
+            },
+            summary: "s".into(),
+        };
+        let r = opened_another_program(r, &["x".into()]);
+        assert!(matches!(r.outcome, Outcome::Refused { .. }));
+    }
+    use super::{Changes, Outcome, Performed, extension, names_window, opened_another_program};
 
     #[test]
     fn a_goal_names_a_window_by_part_of_its_title() {

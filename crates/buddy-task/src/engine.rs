@@ -41,6 +41,9 @@ pub struct Limits {
     /// The same action refused or without effect this many times in a task
     /// ends it as stuck.
     pub same_failure: u32,
+    /// The same screen back this many times after actions: going in a
+    /// circle (warned one time sooner), so stuck.
+    pub same_screen: u32,
 }
 
 impl Default for Limits {
@@ -56,6 +59,7 @@ impl Default for Limits {
             person_wait: Duration::from_secs(60),
             hung_wait: Duration::from_secs(15),
             same_failure: 3,
+            same_screen: 5,
         }
     }
 }
@@ -214,6 +218,15 @@ pub async fn run(
     let mut no_progress = 0u32;
     let mut warned = false;
     let mut unbacked = 0u32;
+    // Items Buddy's own checks saw disappear from a window that stayed the
+    // same (a deleted file leaving its list): what "done" can cite for a
+    // removal, which no longer shows on the screen.
+    let mut gone: Vec<String> = Vec::new();
+    // Items (files, rows, entries) that appeared as a side effect: shown to
+    // the brain once before "done" is taken, if still there and not named
+    // in the goal (seen live: a stray "- Copy" left by a move).
+    let mut appeared: Vec<String> = Vec::new();
+    let mut reviewed = false;
     let mut no_effect_by_sig: std::collections::HashMap<String, u32> = Default::default();
     // Every action tried, however it went: the same one again and again
     // (open, close, open...) is a loop even when each one changes something.
@@ -221,6 +234,10 @@ pub async fn run(
     // The same action refused or without effect, over the whole task: a
     // brain that keeps doing it is ignoring what Buddy tells it.
     let mut failed_by_sig: std::collections::HashMap<String, u32> = Default::default();
+    // Screens seen right after an action, by their text: a circle shows as
+    // the same screen coming back (seen live: clear, type, clear, type...).
+    let mut screens_after_action: std::collections::HashMap<String, u32> = Default::default();
+    let mut acted_last = false;
     let mut last_progress_line = started;
     let mut person_used = false;
 
@@ -264,6 +281,20 @@ pub async fn run(
             Ok(v) => v,
             Err(e) => break End::Blind { error: e },
         };
+        if std::mem::take(&mut acted_last) {
+            let seen = screens_after_action.entry(view.text.clone()).or_default();
+            *seen += 1;
+            if *seen >= limits.same_screen {
+                break End::Stuck;
+            }
+            if *seen + 1 == limits.same_screen {
+                view.notes.push(format!(
+                    "This same screen has come back {} times after your actions: you are going in a \
+                     circle. Do something different (another way to the goal), or call cannot.",
+                    *seen
+                ));
+            }
+        }
         // A window that isn't answering is waited out before the brain is
         // asked: nothing can be done in it, and a brain shown only that
         // tends to improvise elsewhere (seen live).
@@ -359,8 +390,39 @@ pub async fn run(
         let what = describe(&action, &view);
 
         match &action {
+            // A "done" whose own summary says it failed is a cannot (seen
+            // live: "done: I was unable to complete the task").
+            Action::Done { summary, .. } if says_it_failed(summary) => {
+                step.result = "cannot";
+                r.steps.push(step);
+                break End::Cannot {
+                    reason: summary.clone(),
+                };
+            }
             Action::Done { summary, evidence } => {
-                if backed(evidence, &view) {
+                let left: Vec<&String> = appeared
+                    .iter()
+                    .filter(|a| !a.trim().is_empty() && !has_phrase(goal, a))
+                    .filter(|a| view.controls.iter().any(|c| c.name == **a))
+                    .collect();
+                if !reviewed && !left.is_empty() && backed(evidence, &view, &gone) {
+                    reviewed = true;
+                    let names = left
+                        .iter()
+                        .map(|a| format!("\"{}\"", clip(a, 60)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    step.result = "review";
+                    step.detail = format!("new items still there: {names}");
+                    log.push(format!(
+                        "{n}. Before done: these appeared during the task and are still there, and the \
+                         goal doesn't name them: {names}. If one is a leftover of your own (a stray \
+                         copy, a wrong entry), undo it now. If they belong, call done again."
+                    ));
+                    r.steps.push(step);
+                    continue;
+                }
+                if backed(evidence, &view, &gone) {
                     step.result = "done";
                     r.steps.push(step);
                     break End::Done {
@@ -470,9 +532,28 @@ pub async fn run(
         let t = Instant::now();
         step.acted_at = Some(started.elapsed());
         let Performed { outcome, summary } = world.perform(&action).await;
+        acted_last = !matches!(action, Action::Wait { .. });
         step.act_ms = t.elapsed().as_millis() as u64;
         r.first_action.get_or_insert(started.elapsed());
         let (kind, progress) = classify(&outcome, action.expect());
+        if let Outcome::Verified { changes, .. }
+        | Outcome::Happened { changes }
+        | Outcome::Unexpected { changes, .. } = &outcome
+            && changes.window.is_none()
+        {
+            gone.extend(changes.disappeared.iter().map(|d| item_name(d)));
+            appeared.extend(
+                changes
+                    .appeared
+                    .iter()
+                    .filter(|a| {
+                        ["list_item ", "data_item ", "tree_item ", "row "]
+                            .iter()
+                            .any(|r| a.starts_with(r))
+                    })
+                    .map(|a| item_name(a)),
+            );
+        }
         step.result = kind;
         step.detail = summary.clone();
         let sig = action.signature();
@@ -539,6 +620,7 @@ pub async fn run(
             limits,
             stopped,
             &mut r,
+            &gone,
         )
         .await
         .unwrap_or(End::Stuck)
@@ -567,6 +649,7 @@ async fn conclude(
     limits: Limits,
     stopped: &(dyn Fn() -> bool + Send + Sync),
     r: &mut TaskReport,
+    gone: &[String],
 ) -> Option<End> {
     let view = world.look().await.ok()?;
     let mut log = log.to_vec();
@@ -596,7 +679,10 @@ async fn conclude(
     };
     match crate::action::parse(&name, &args).ok()?.action {
         Action::Cannot { reason } => Some(End::Cannot { reason }),
-        Action::Done { summary, evidence } if backed(&evidence, &view) => {
+        Action::Done { summary, .. } if says_it_failed(&summary) => {
+            Some(End::Cannot { reason: summary })
+        }
+        Action::Done { summary, evidence } if backed(&evidence, &view, gone) => {
             Some(End::Done { summary, evidence })
         }
         _ => None,
@@ -736,9 +822,149 @@ fn misnamed(action: &Action, named: Option<&str>, view: &View) -> Option<String>
     })
 }
 
+/// Whether the "done" evidence holds. A claim that something is gone
+/// ("\"old-log\" is gone") holds only for a removal Buddy itself saw, of an
+/// item not on the screen now: quoted text being present is the opposite of
+/// it. Any other evidence must be on the screen.
+fn backed(evidence: &str, view: &View, gone: &[String]) -> bool {
+    if claims_removal(evidence) {
+        removal_seen(evidence, view, gone)
+    } else {
+        on_screen(evidence, view) || removal_seen(evidence, view, gone)
+    }
+}
+
+/// Words saying something is no longer there.
+const GONE_WORDS: [&str; 8] = [
+    "gone",
+    "disappear",
+    "deleted",
+    "removed",
+    "no longer",
+    "not listed",
+    "not shown",
+    "closed",
+];
+
+/// Evidence that quotes items and, in its own words outside the quotes,
+/// says they are gone. Screen text that itself holds such a word ("Store
+/// closed on Sundays", quoted whole) is not a claim.
+fn claims_removal(evidence: &str) -> bool {
+    let outside: String = evidence
+        .split(['"', '\u{201c}', '\u{201d}'])
+        .step_by(2)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    evidence.contains(['"', '\u{201c}', '\u{201d}'])
+        && GONE_WORDS.iter().any(|w| outside.contains(w))
+}
+
+/// A summary in which Buddy says it didn't manage the goal (first person:
+/// "I couldn't", "I was unable"), not one reporting a failure it read.
+fn says_it_failed(summary: &str) -> bool {
+    let s = one_space(&summary.to_lowercase().replace('\u{2019}', "'"));
+    [
+        "i was unable",
+        "i am unable",
+        "i'm unable",
+        "i could not",
+        "i couldn't",
+        "i can't",
+        "i cannot",
+        "i failed",
+        "i wasn't able",
+        "i was not able",
+        "i did not manage",
+        "i didn't manage",
+        "unable to complete",
+        "could not complete",
+        "couldn't complete",
+    ]
+    .iter()
+    .any(|p| s.contains(p))
+}
+
+/// The details the screen listing gives in brackets after items ("(Date
+/// modified: ...; Size: 1.95 KB)"), spacing made one; positions ("(473,
+/// 227)") left out.
+fn details(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut rest = line;
+        while let Some(a) = rest.find('(') {
+            let Some(len) = rest[a..].find(')') else {
+                break;
+            };
+            let inner = one_space(&rest[a + 1..a + len]);
+            let position = inner
+                .split(',')
+                .all(|p| !p.trim().is_empty() && p.trim().chars().all(|c| c.is_ascii_digit()));
+            if !inner.is_empty() && !position {
+                out.push(inner);
+            }
+            rest = &rest[a + len + 1..];
+        }
+    }
+    out
+}
+
+/// The name in a change line: `list_item "old-log"` -> `old-log`.
+fn item_name(line: &str) -> String {
+    match (line.find('"'), line.rfind('"')) {
+        (Some(a), Some(b)) if b > a => line[a + 1..b].to_owned(),
+        _ => line.trim().to_owned(),
+    }
+}
+
+/// Text with every run of spaces made one (the screen's own spacing varies:
+/// "7:29 PM;  Type"), so a quote isn't refused for its spacing.
+fn one_space(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Evidence for a removal: it says an item is gone, Buddy's own checks saw
+/// that item disappear during the task, and it isn't on the screen now.
+fn removal_seen(evidence: &str, view: &View, gone: &[String]) -> bool {
+    let l = evidence.to_lowercase();
+    if !GONE_WORDS.iter().any(|w| l.contains(w)) {
+        return false;
+    }
+    let absent = |g: &str| !on_screen(&format!("\"{g}\""), view);
+    let seen = |q: &str| {
+        gone.iter()
+            .any(|g| one_space(g).eq_ignore_ascii_case(&one_space(q)))
+    };
+    let quoted: Vec<&str> = evidence
+        .split(['"', '\u{201c}', '\u{201d}'])
+        .skip(1)
+        .step_by(2)
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .collect();
+    if quoted.is_empty() {
+        gone.iter().any(|g| {
+            !g.trim().is_empty() && has_phrase(&one_space(evidence), &one_space(g)) && absent(g)
+        })
+    } else {
+        // Every quoted item: seen to go, and not back.
+        quoted.iter().all(|q| seen(q) && absent(q))
+    }
+}
+
 /// Whether the "done" evidence is on the current screen: the whole of it, or
 /// every part the brain quoted.
-fn backed(evidence: &str, view: &View) -> bool {
+fn on_screen(evidence: &str, view: &View) -> bool {
+    // An odd number of quote marks is a slip (seen live: `name" (Size: 1.95
+    // KB`): no part is really quoted, so the text is read in pieces.
+    let marks = evidence.matches(['"', '\u{201c}', '\u{201d}']).count();
+    let unquoted;
+    let evidence = if marks % 2 == 1 {
+        unquoted = evidence.replace(['"', '\u{201c}', '\u{201d}'], " ");
+        unquoted.as_str()
+    } else {
+        evidence
+    };
     let quoted: Vec<&str> = evidence
         .split(['"', '\u{201c}', '\u{201d}'])
         .skip(1)
@@ -758,7 +984,10 @@ fn backed(evidence: &str, view: &View) -> bool {
     } else {
         quoted
     };
-    let hay: Vec<&str> = view
+    // What the brain was shown: the window, texts, controls' names and
+    // values, and each item's details (a file's size). Not the listing's
+    // markup (control numbers, positions), nor Buddy's own notes.
+    let hay: Vec<String> = view
         .window
         .iter()
         .map(String::as_str)
@@ -768,8 +997,14 @@ fn backed(evidence: &str, view: &View) -> bool {
                 .iter()
                 .flat_map(|c| std::iter::once(c.name.as_str()).chain(c.value.as_deref())),
         )
+        .map(one_space)
+        .chain(details(&view.text))
         .collect();
-    let found = |p: &str| !p.is_empty() && hay.iter().any(|h| has_phrase(h, p));
+    let hay: Vec<&str> = hay.iter().map(String::as_str).collect();
+    let found = |p: &str| {
+        let p = one_space(p);
+        !p.is_empty() && hay.iter().any(|h| has_phrase(h, &p))
+    };
     !parts.is_empty()
         && parts.iter().all(|p| {
             found(p)
@@ -900,5 +1135,30 @@ fn clip(s: &str, n: usize) -> String {
         format!("{}…", s.chars().take(n).collect::<String>())
     } else {
         s.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{details, says_it_failed};
+
+    #[test]
+    fn a_summary_saying_buddy_failed_is_told_apart_from_a_failure_read() {
+        assert!(says_it_failed(
+            "I was unable to complete the task because..."
+        ));
+        assert!(says_it_failed("I couldn\u{2019}t find the file."));
+        assert!(!says_it_failed("The page says: Upload failed."));
+        assert!(!says_it_failed("The square root of 1764 is 42."));
+    }
+
+    #[test]
+    fn item_details_are_read_but_not_positions_or_numbers() {
+        let t = "[47] list_item \"alpha report\" at (473, 227) selected (Date modified: 7:29 PM;  Size: 1.95 KB)";
+        assert_eq!(
+            details(t),
+            vec!["Date modified: 7:29 PM; Size: 1.95 KB".to_string()]
+        );
+        assert!(details("[1] button \"One\"").is_empty());
     }
 }

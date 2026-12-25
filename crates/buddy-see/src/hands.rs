@@ -95,6 +95,9 @@ pub struct Changes {
     pub text_appeared: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_gone: Vec<String>,
+    /// Something was cut or copied (the clipboard changed).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clipboard: bool,
 }
 
 impl Changes {
@@ -242,7 +245,10 @@ fn minus(a: &[String], b: &[String]) -> Vec<String> {
 
 /// What changed from `before` to `after`.
 pub fn changes(before: &Observation, after: &Observation) -> Changes {
-    let mut c = Changes::default();
+    let mut c = Changes {
+        clipboard: before.clipboard != after.clipboard,
+        ..Changes::default()
+    };
     match (&before.window, &after.window) {
         (Some(b), Some(a)) if b.handle != a.handle => {
             c.window = Some(format!(
@@ -628,10 +634,23 @@ impl Eyes {
         expect: Option<Expect>,
         halt: Mark,
     ) -> Report {
-        let chord = match Chord::press(keys) {
-            Ok(c) => c,
-            Err(e) => return refused(format!("{keys:?} is not a key Buddy can press: {e}")),
-        };
+        // One chord ("ctrl+s") or several in turn ("2 4 0", "ctrl+a delete").
+        // A single character with no key of its own ("*", "%") is typed as
+        // that character, as a person types it.
+        let mut chords: Vec<Result<Chord, String>> = Vec::new();
+        for k in key_sequence(keys) {
+            match Chord::press(&k) {
+                Ok(c) => chords.push(Ok(c)),
+                Err(_) if k.chars().count() == 1 => chords.push(Err(k)),
+                Err(e) => return refused(format!("{k:?} is not a key Buddy can press: {e}")),
+            }
+        }
+        if chords.is_empty() || chords.len() > MAX_CHORDS {
+            return refused(format!(
+                "give 1 to {MAX_CHORDS} keys to press, not {}",
+                chords.len()
+            ));
+        }
         let (element, _, app) = match preflight(before, target) {
             Ok(x) => x,
             Err(r) => return *r,
@@ -646,7 +665,15 @@ impl Eyes {
             expect,
             Method::Keyboard,
             halt,
-            move |w, h| buddy_win::input::press(w, chord, h),
+            move |w, h| {
+                for c in &chords {
+                    match c {
+                        Ok(c) => buddy_win::input::press(w, *c, h)?,
+                        Err(ch) => buddy_win::input::type_text(w, ch, h)?,
+                    }
+                }
+                Ok(())
+            },
         )
         .await
     }
@@ -1250,6 +1277,26 @@ pub fn region_changed(before: &Frame, after: &Frame, at: Point, half: i32) -> bo
     false
 }
 
+/// Most chords one `keys` action presses in turn.
+const MAX_CHORDS: usize = 24;
+
+/// The chords in a key sequence: separated by spaces, with "ctrl + s"
+/// read as one chord.
+pub fn key_sequence(keys: &str) -> Vec<String> {
+    let mut joined = String::new();
+    for part in keys.split('+') {
+        if !joined.is_empty() {
+            joined.push('+');
+        }
+        joined.push_str(if joined.is_empty() {
+            part.trim_end()
+        } else {
+            part.trim()
+        });
+    }
+    joined.split_whitespace().map(str::to_owned).collect()
+}
+
 /// The person's hands must have been still this long before Buddy acts.
 const STILL_FOR: Duration = Duration::from_millis(300);
 /// Longest Buddy waits for that before saying so instead of acting.
@@ -1448,6 +1495,27 @@ fn preflight(before: &Observation, id: Option<u32>) -> Result<Cleared<'_>, Box<R
 
 #[cfg(test)]
 pub(crate) mod tests {
+
+    #[test]
+    fn a_cut_or_copy_is_a_change_though_the_screen_is_the_same() {
+        let before = obs(1, "W", vec![], &["a"]);
+        let mut after = obs(1, "W", vec![], &["a"]);
+        assert!(changes(&before, &after).is_empty());
+        after.clipboard = before.clipboard + 1;
+        let c = changes(&before, &after);
+        assert!(c.clipboard && !c.is_empty());
+    }
+
+    #[test]
+    fn a_key_sequence_splits_on_spaces_but_keeps_chords_whole() {
+        assert_eq!(super::key_sequence("2 4 0"), vec!["2", "4", "0"]);
+        assert_eq!(super::key_sequence("ctrl + s"), vec!["ctrl+s"]);
+        assert_eq!(
+            super::key_sequence("ctrl+a delete"),
+            vec!["ctrl+a", "delete"]
+        );
+        assert_eq!(super::key_sequence(" enter "), vec!["enter"]);
+    }
     use super::*;
     use crate::{OcrScope, TextItem, Timings};
     use buddy_core::{Point, Rect, Role};
@@ -1524,6 +1592,7 @@ pub(crate) mod tests {
             warnings: Vec::new(),
             not_responding: false,
             private: false,
+            clipboard: 0,
             tree: Some(1),
             remote: None,
         }

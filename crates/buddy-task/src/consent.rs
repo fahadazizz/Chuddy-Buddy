@@ -240,7 +240,14 @@ fn in_shell(view: &View) -> bool {
 }
 
 fn keys_commit(keys: &str, view: &View, place: &str) -> Option<String> {
-    let k = keys.to_lowercase().replace(' ', "");
+    // A sequence ("d i r enter") is held if any chord in it commits.
+    buddy_see::hands::key_sequence(keys)
+        .iter()
+        .find_map(|k| chord_commits(k, keys, view, place))
+}
+
+fn chord_commits(chord: &str, keys: &str, view: &View, place: &str) -> Option<String> {
+    let k = chord.to_lowercase();
     let parts: Vec<&str> = k.split('+').collect();
     let last = parts.last().copied().unwrap_or("");
     if (last == "enter" || last == "return") && in_shell(view) {
@@ -299,6 +306,16 @@ mod tests {
         assert!(needs_yes(&enter, &v).is_some(), "unknown class: held");
         v.window_class = Some("WindowsForms10.Window.8.app.0.1".into());
         assert_eq!(needs_yes(&enter, &v), None);
+        v.window_class = Some("ConsoleWindowClass".into());
+        let typed_then_enter = Action::Keys {
+            keys: "d i r enter".into(),
+            expect: ExpectSpec::none(),
+        };
+        assert!(
+            needs_yes(&typed_then_enter, &v).is_some(),
+            "any chord in a sequence"
+        );
+        v.window_class = Some("WindowsForms10.Window.8.app.0.1".into());
         v.app = Some("WindowsTerminal.exe".into());
         v.window_class = Some("CASCADIA_HOSTING_WINDOW_CLASS".into());
         assert!(needs_yes(&enter, &v).is_some());

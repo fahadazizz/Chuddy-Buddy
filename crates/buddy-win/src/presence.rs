@@ -11,7 +11,7 @@
 //! reinstalled, rather than act blind.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -75,11 +75,79 @@ pub fn now() -> u64 {
     unsafe { GetTickCount64() }
 }
 
-fn note(injected: bool) {
+/// For acceptance checks: every input event the hooks see, when recording
+/// is on (off by default; the hook then only reads one flag). Each entry is
+/// the tick shifted left once, with the low bit set for an injected event;
+/// beside it, the window in front when the event came.
+const LOG_LEN: usize = 1 << 15;
+static LOG_ON: AtomicBool = AtomicBool::new(false);
+static LOG_NEXT: AtomicUsize = AtomicUsize::new(0);
+static LOG: [AtomicU64; LOG_LEN] = [const { AtomicU64::new(0) }; LOG_LEN];
+static LOG_FRONT: [AtomicIsize; LOG_LEN] = [const { AtomicIsize::new(0) }; LOG_LEN];
+
+/// Starts (or keeps) recording input events; returns the position to read
+/// from with [`events_since`].
+#[doc(hidden)]
+pub fn record_events() -> usize {
+    LOG_ON.store(true, Ordering::SeqCst);
+    LOG_NEXT.load(Ordering::SeqCst)
+}
+
+/// Marks the input Buddy itself sends (the events' extra info), so the
+/// hook tells it apart from other programs' injected input (dictation,
+/// paste and remote-control tools inject too).
+pub const BUDDY_INPUT: usize = 0x4255_4459;
+
+/// One recorded input event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Event {
+    /// The system tick, in ms.
+    pub at: u64,
+    /// Sent by a program (Buddy's input is), not by a person's hand.
+    pub injected: bool,
+    /// Sent by Buddy (marked with [`BUDDY_INPUT`]).
+    pub buddy: bool,
+    /// The window in front when the event came: where keys go.
+    pub front: isize,
+}
+
+/// The events recorded since `from`. Only the last `LOG_LEN` are kept.
+#[doc(hidden)]
+pub fn events_since(from: usize) -> Vec<Event> {
+    let next = LOG_NEXT.load(Ordering::SeqCst);
+    let start = from.max(next.saturating_sub(LOG_LEN));
+    (start..next)
+        .filter_map(|i| {
+            let e = LOG[i % LOG_LEN].load(Ordering::Relaxed);
+            (e != 0).then(|| Event {
+                at: e >> 2,
+                injected: e & 1 == 1,
+                buddy: e & 2 == 2,
+                front: LOG_FRONT[i % LOG_LEN].load(Ordering::Relaxed),
+            })
+        })
+        .collect()
+}
+
+fn note(injected: bool, buddy: bool) {
     let t = now();
-    if injected {
+    if LOG_ON.load(Ordering::Relaxed) {
+        let i = LOG_NEXT.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: plain query.
+        let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        LOG_FRONT[i % LOG_LEN].store(front.0 as isize, Ordering::Relaxed);
+        LOG[i % LOG_LEN].store(
+            (t << 2) | (u64::from(buddy) << 1) | u64::from(injected),
+            Ordering::Relaxed,
+        );
+    }
+    // Only Buddy's own input is Buddy: input another program injects (a
+    // dictation, paste or remote-control tool) is someone using the PC, so
+    // Buddy waits for it as for a hand on the keyboard.
+    if buddy {
         LAST_INJECTED.store(t, Ordering::Relaxed);
     } else {
+        let _ = injected;
         LAST_PHYSICAL.store(t, Ordering::Relaxed);
     }
 }
@@ -92,7 +160,7 @@ extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         if !injected {
             KEYS.fetch_add(1, Ordering::Relaxed);
         }
-        note(injected);
+        note(injected, injected && k.dwExtraInfo == BUDDY_INPUT);
     }
     // SAFETY: passes the event on unchanged.
     unsafe { CallNextHookEx(None, code, wp, lp) }
@@ -110,7 +178,7 @@ extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 BUTTONS.fetch_add(1, Ordering::Relaxed);
             }
         }
-        note(injected);
+        note(injected, injected && m.dwExtraInfo == BUDDY_INPUT);
     }
     // SAFETY: passes the event on unchanged.
     unsafe { CallNextHookEx(None, code, wp, lp) }
@@ -220,5 +288,5 @@ pub fn confirm_seen(sent: u64, wait: Duration) -> bool {
 /// For tests: records a physical event now, as the hook would.
 #[doc(hidden)]
 pub fn simulate_physical_input() {
-    note(false);
+    note(false, false);
 }

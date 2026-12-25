@@ -101,6 +101,10 @@ pub struct Observation {
     /// and Buddy does not act in it.
     #[serde(default)]
     pub private: bool,
+    /// The clipboard's change count at the look: a cut or copy shows as a
+    /// change, though nothing on screen may change (hands.rs).
+    #[serde(default)]
+    pub clipboard: u32,
     /// The UI Automation snapshot the elements came from: actions on them go
     /// through it (hands.rs). None when the controls couldn't be read.
     #[serde(skip)]
@@ -381,6 +385,7 @@ impl Eyes {
             warnings,
             not_responding,
             private,
+            clipboard: buddy_win::display::clipboard_seq(),
             tree: tree_id,
             remote: None,
         })
@@ -404,6 +409,7 @@ impl Observation {
             warnings: self.warnings.clone(),
             not_responding: self.not_responding,
             private: self.private,
+            clipboard: self.clipboard,
             tree: None,
             remote: self.remote,
         }

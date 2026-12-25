@@ -449,7 +449,16 @@ async fn a_stuck_task_gets_one_last_step_to_say_why_and_nothing_more_is_done() {
     });
     let mut w = app_world();
     let done = w.done.clone();
-    let r = go(&brain, &mut w, &FakePerson::default(), Limits::default()).await;
+    let r = go(
+        &brain,
+        &mut w,
+        &FakePerson::default(),
+        Limits {
+            same_screen: 99,
+            ..Limits::default()
+        },
+    )
+    .await;
     assert_eq!(
         r.end,
         End::Cannot {
@@ -458,7 +467,11 @@ async fn a_stuck_task_gets_one_last_step_to_say_why_and_nothing_more_is_done() {
     );
     assert_eq!(
         done.lock().unwrap().len() as u32,
-        Limits::default().stuck_after
+        Limits {
+            same_screen: 99,
+            ..Limits::default()
+        }
+        .stuck_after
     );
 }
 
@@ -549,6 +562,119 @@ async fn nothing_is_done_while_the_person_uses_the_pc_during_the_brains_thinking
     );
     assert!(t.elapsed() >= Duration::from_secs(3));
     assert!(matches!(r.end, End::Done { .. }), "{:?}", r.end);
+}
+
+#[tokio::test]
+async fn evidence_is_matched_whatever_its_spacing() {
+    let brain = FakeBrain::calls(vec![(
+        "done",
+        json!({"summary": "s", "evidence": "\"7:29 PM; Type: Text Source File\""}),
+    )]);
+    let mut w = app_world();
+    w.view
+        .texts
+        .push("Date modified: 7:29 PM;  Type: Text Source File".into());
+    let r = go(&brain, &mut w, &FakePerson::default(), Limits::default()).await;
+    assert!(matches!(r.end, End::Done { .. }), "{:?}", r.steps);
+}
+
+#[tokio::test]
+async fn a_removal_buddy_saw_backs_done_but_a_claimed_one_does_not() {
+    // "Welcome" is on screen: saying it is gone is refused. Pressing One
+    // removes it (Buddy's check sees it go): then the same claim holds.
+    let claim = || {
+        (
+            "done",
+            json!({"summary": "s", "evidence": "\"Welcome\" is gone"}),
+        )
+    };
+    let brain = FakeBrain::calls(vec![claim(), ("act", press(2)), claim()]);
+    let mut w = FakeWorld::new(app(), |_, v: &mut View| {
+        v.texts.retain(|t| t != "Welcome");
+        Outcome::Verified {
+            how: "x".into(),
+            changes: Changes {
+                disappeared: vec!["text \"Welcome\"".into()],
+                ..Changes::default()
+            },
+        }
+    });
+    let r = go(&brain, &mut w, &FakePerson::default(), Limits::default()).await;
+    assert_eq!(r.steps[0].result, "unbacked", "{:?}", r.steps);
+    assert!(matches!(r.end, End::Done { .. }), "{:?}", r.steps);
+}
+
+#[tokio::test]
+async fn a_removal_never_seen_does_not_back_done() {
+    // Not on screen, but Buddy never saw it go (never there, or elsewhere).
+    let brain = FakeBrain::calls(vec![
+        (
+            "done",
+            json!({"summary": "s", "evidence": "\"report.docx\" is deleted"}),
+        ),
+        ("cannot", json!({"reason": "x"})),
+    ]);
+    let mut w = app_world();
+    let r = go(&brain, &mut w, &FakePerson::default(), Limits::default()).await;
+    assert_eq!(r.steps[0].result, "unbacked");
+    assert!(!matches!(r.end, End::Done { .. }));
+}
+
+#[tokio::test]
+async fn going_in_a_circle_is_warned_then_stuck() {
+    // Every press brings back the same screen (clear, retype, clear...).
+    let brain = FakeBrain::with(|_| Ok(answer(("act".into(), press(2)))));
+    let mut w = FakeWorld::new(app(), |_, v: &mut View| {
+        v.texts = vec!["Welcome".to_string()];
+        Outcome::Happened {
+            changes: Changes::default(),
+        }
+    });
+    let r = go(
+        &brain,
+        &mut w,
+        &FakePerson::default(),
+        Limits {
+            same_failure: 99,
+            stuck_after: 99,
+            ..Limits::default()
+        },
+    )
+    .await;
+    assert!(matches!(r.end, End::Stuck), "{:?}", r.end);
+    assert!(r.steps.len() <= 7, "{} steps", r.steps.len());
+}
+
+#[tokio::test]
+async fn a_leftover_item_is_shown_once_before_done_is_taken() {
+    // Pressing One adds an entry the goal doesn't name; the first done is
+    // held for review, the second is taken.
+    let done = || ("done", json!({"summary": "s", "evidence": "Welcome"}));
+    let brain = FakeBrain::calls(vec![("act", press(2)), done(), done()]);
+    let mut w = FakeWorld::new(app(), |_, v: &mut View| {
+        v.controls.push(control(9, "list_item", "notes - Copy"));
+        Outcome::Happened {
+            changes: Changes {
+                appeared: vec!["list_item \"notes - Copy\"".into()],
+                ..Changes::default()
+            },
+        }
+    });
+    let r = go(&brain, &mut w, &FakePerson::default(), Limits::default()).await;
+    assert_eq!(r.steps[1].result, "review", "{:?}", r.steps);
+    assert!(matches!(r.end, End::Done { .. }), "{:?}", r.end);
+}
+
+#[tokio::test]
+async fn evidence_with_a_stray_quote_mark_is_read_in_pieces() {
+    let brain = FakeBrain::calls(vec![(
+        "done",
+        json!({"summary": "s", "evidence": "Welcome\" (Size: 1.95 KB"}),
+    )]);
+    let mut w = app_world();
+    w.view.texts.push("Size: 1.95 KB".into());
+    let r = go(&brain, &mut w, &FakePerson::default(), Limits::default()).await;
+    assert!(matches!(r.end, End::Done { .. }), "{:?}", r.steps);
 }
 
 #[tokio::test]
@@ -701,9 +827,25 @@ async fn no_verified_change_for_too_long_ends_stuck() {
         )))
     });
     let mut w = app_world();
-    let r = go(&brain, &mut w, &FakePerson::default(), Limits::default()).await;
+    let r = go(
+        &brain,
+        &mut w,
+        &FakePerson::default(),
+        Limits {
+            same_screen: 99,
+            ..Limits::default()
+        },
+    )
+    .await;
     assert_eq!(r.end, End::Stuck);
-    assert_eq!(r.steps.len() as u32, Limits::default().stuck_after);
+    assert_eq!(
+        r.steps.len() as u32,
+        Limits {
+            same_screen: 99,
+            ..Limits::default()
+        }
+        .stuck_after
+    );
     assert!(r.spoken().contains("isn't finished"));
 }
 
@@ -728,7 +870,16 @@ async fn progress_resets_the_stuck_count() {
         }))
     });
     let mut w = app_world();
-    let r = go(&brain, &mut w, &FakePerson::default(), Limits::default()).await;
+    let r = go(
+        &brain,
+        &mut w,
+        &FakePerson::default(),
+        Limits {
+            same_screen: 99,
+            ..Limits::default()
+        },
+    )
+    .await;
     assert!(matches!(r.end, End::Done { .. }), "{:?}", r.end);
 }
 
@@ -1144,18 +1295,25 @@ async fn a_number_that_points_at_another_control_is_refused() {
 }
 
 #[tokio::test]
-async fn a_point_with_both_a_control_and_a_spot_is_not_guessed() {
+async fn a_point_with_both_a_control_and_a_spot_goes_by_the_checked_control() {
+    // The control is taken (Send: a commit, so a yes is asked; declined
+    // here), and a number naming another control is refused, spot or not.
     let brain = FakeBrain::calls(vec![
         (
             "point",
             json!({"control": 6, "name": "Send", "x": 250, "y": 300, "gesture": "click", "expect": {}}),
+        ),
+        (
+            "point",
+            json!({"control": 6, "name": "Archive", "x": 250, "y": 300, "gesture": "double_click", "expect": {}}),
         ),
         ("cannot", json!({"reason": "x"})),
     ]);
     let mut w = app_world();
     let done = w.done.clone();
     let r = go(&brain, &mut w, &FakePerson::default(), Limits::default()).await;
-    assert_eq!(r.steps[0].result, "invalid");
+    assert_eq!(r.steps[0].result, "declined", "{:?}", r.steps);
+    assert_eq!(r.steps[1].result, "refused", "{:?}", r.steps);
     assert!(done.lock().unwrap().is_empty());
 }
 
@@ -1203,7 +1361,16 @@ async fn unexpected_changes_are_progress_not_stuck() {
             ..Default::default()
         },
     });
-    let r = go(&brain, &mut w, &FakePerson::default(), Limits::default()).await;
+    let r = go(
+        &brain,
+        &mut w,
+        &FakePerson::default(),
+        Limits {
+            same_screen: 99,
+            ..Limits::default()
+        },
+    )
+    .await;
     assert!(matches!(r.end, End::Done { .. }), "{:?}", r.end);
 }
 
@@ -1222,7 +1389,16 @@ async fn the_same_action_three_times_is_called_out_even_when_it_changes_things()
         }))
     });
     let mut w = FakeWorld::new(app(), |_, _| verified());
-    let _ = go(&brain, &mut w, &FakePerson::default(), Limits::default()).await;
+    let _ = go(
+        &brain,
+        &mut w,
+        &FakePerson::default(),
+        Limits {
+            same_screen: 99,
+            ..Limits::default()
+        },
+    )
+    .await;
     let seen = brain.seen.lock().unwrap();
     let log = &seen[6].log;
     assert!(log[4].contains("same action 3 times"), "{log:?}");

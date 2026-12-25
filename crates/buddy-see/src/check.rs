@@ -189,6 +189,7 @@ mod tests {
             warnings: Vec::new(),
             not_responding: false,
             private: false,
+            clipboard: 0,
             tree: None,
             remote: None,
         }

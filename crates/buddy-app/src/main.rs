@@ -4,6 +4,7 @@
 
 mod accept;
 mod bench;
+mod bench_checks;
 mod brain_probe;
 mod helper;
 mod logging;

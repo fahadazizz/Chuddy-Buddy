@@ -398,7 +398,17 @@ fn run(
     let a = before.node.actions;
     match verb {
         Verb::Press => {
-            if a.invoke
+            // An item in a list, tree, table or tab strip: a click selects
+            // it. Its Invoke is the double-click (a file opens in its app;
+            // seen live), so it is not what pressing it means.
+            if a.select
+                && matches!(
+                    before.node.role,
+                    Role::ListItem | Role::TreeItem | Role::DataItem | Role::TabItem
+                )
+            {
+                run(uia, e, before, &Verb::Select)
+            } else if a.invoke
                 && before.node.role == Role::Button
                 && let Some(hwnd) = classic_push_button(e)
             {

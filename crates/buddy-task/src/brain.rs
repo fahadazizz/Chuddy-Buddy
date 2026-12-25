@@ -32,13 +32,18 @@ person.\n\
 - When you replace text in a field, write it in the form the field showed: an edit box can hold part \
 of a name (a file name without its extension, shown as the screen lists files), and what you type is the \
 whole of what it will hold. After a change, check the result in the form the app gives it.\n\
+- Enter a number or text by typing it (`type_text` into a field, or `keys` such as \"2 4 0\"), not by \
+pressing on-screen key buttons one at a time.\n\
+- If you changed something the goal didn't ask for (a stray copy, a wrong value), undo it before `done`, \
+or say so in `done`.\n\
 - Never type into password fields. Don't do more than the goal asks. Never make up a value the person \
 didn't give (a name, number, address, date or choice between options): if the goal needs one, call `ask`. \
 Writing words the person asked you to write is fine. If the goal is unclear, call `ask`.\n\
 - Work only in what the goal names or what is open on screen. Never guess a web address or a file \
 location; if the app or page you need isn't there or isn't answering, say so with `cannot` or `ask`.\n\
 - Call `done` only when the current screen shows the goal is met, with `evidence` copied exactly from the \
-screen. If the goal asks for information, put the answer in `summary`. Call `cannot` when it can't be done.";
+screen; for something removed, which no longer shows, name it as gone (\"old-log\" is gone) once an \
+outcome has shown it disappear. If the goal asks for information, put the answer in `summary`. Call `cannot` when it can't be done.";
 
 /// One step's input.
 #[derive(Debug, Clone, Default)]

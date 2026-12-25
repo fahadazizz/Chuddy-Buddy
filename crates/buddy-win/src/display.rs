@@ -303,6 +303,13 @@ fn process_facts(pid: u32) -> (Option<String>, Option<bool>) {
     }
 }
 
+/// The clipboard's change count: it moves when anything is cut or copied
+/// (no clipboard content is read).
+pub fn clipboard_seq() -> u32 {
+    // SAFETY: plain query.
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
 /// Asks a window to close, as its close button would (WM_CLOSE). The app
 /// may still ask to save first.
 pub fn close_window(window: Handle) {
