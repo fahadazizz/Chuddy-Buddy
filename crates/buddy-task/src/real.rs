@@ -565,6 +565,7 @@ impl RealWorld {
                     Verb::Press => buddy_win::Verb::Press,
                     Verb::Toggle => buddy_win::Verb::Toggle,
                     Verb::Select => buddy_win::Verb::Select,
+                    Verb::Open => buddy_win::Verb::Open,
                     Verb::Expand => buddy_win::Verb::Expand,
                     Verb::Collapse => buddy_win::Verb::Collapse,
                     Verb::Focus => buddy_win::Verb::Focus,

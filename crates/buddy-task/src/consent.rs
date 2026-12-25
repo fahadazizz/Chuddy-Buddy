@@ -159,6 +159,191 @@ const RUNS: &[&str] = &[
     ".wsf", ".scr", ".com", ".reg", ".lnk", ".hta", ".cpl",
 ];
 
+/// Programs that, named first in a field and sent with Enter, run a
+/// command or change the system: a Run box, an address bar or a launcher
+/// would start them. Shells count alone; the rest only with arguments.
+const COMMANDS: &[&str] = &[
+    "cmd",
+    "powershell",
+    "pwsh",
+    "wsl",
+    "bash",
+    "wt",
+    "regedit",
+    "mshta",
+    "reg",
+    "msiexec",
+    "rundll32",
+    "certutil",
+    "wscript",
+    "cscript",
+    "net",
+    "sc",
+    "schtasks",
+    "taskkill",
+    "shutdown",
+    "format",
+    "del",
+    "erase",
+    "rd",
+    "rmdir",
+    "diskpart",
+    "bcdedit",
+    "curl",
+    "bitsadmin",
+    "icacls",
+    "takeown",
+    "cipher",
+    "vssadmin",
+    "wmic",
+    "winget",
+    "choco",
+    "pip",
+    "npm",
+    "move",
+    "copy",
+    "ren",
+];
+const SHELL_PROGRAMS: &[&str] = &[
+    "cmd",
+    "powershell",
+    "pwsh",
+    "wsl",
+    "bash",
+    "wt",
+    "regedit",
+    "mshta",
+];
+
+/// What a key press or a typed line sends with Enter from the focused
+/// single-line field: its text as it will stand when Enter lands.
+pub fn submitted(action: &Action, view: &View) -> Option<String> {
+    let field = |id: Option<u32>| {
+        let c = match id {
+            Some(i) => view.control(i),
+            None => view.focused(),
+        }?;
+        (matches!(c.role.as_str(), "edit" | "combobox") && !c.password).then_some(c)
+    };
+    match action {
+        Action::Keys { keys, .. } => {
+            let chords = buddy_see::hands::key_sequence(keys);
+            let at = chords
+                .iter()
+                .position(|k| matches!(k.to_lowercase().as_str(), "enter" | "return"))?;
+            let typed: String = chords[..at]
+                .iter()
+                .filter(|k| k.chars().count() == 1)
+                .map(String::as_str)
+                .collect();
+            let base = field(None)?.value.clone().unwrap_or_default();
+            Some(format!("{base}{typed}").trim().to_owned())
+        }
+        // A go button (OK, Open, Run, Go) sends a field's text as Enter
+        // would: the focused field, or the window's one filled field.
+        Action::Act {
+            control,
+            verb: Verb::Press,
+            ..
+        }
+        | Action::Point {
+            at: Spot::Control(control),
+            gesture: Gesture::Click,
+            ..
+        } => {
+            let b = view.control(*control)?;
+            let go = matches!(
+                b.name.trim().trim_end_matches('.').to_lowercase().as_str(),
+                "ok" | "open" | "run" | "go" | "start" | "enter" | "launch" | "execute"
+            );
+            if !go || !matches!(b.role.as_str(), "button" | "split_button") {
+                return None;
+            }
+            let filled = |c: &&crate::world::Control| {
+                matches!(c.role.as_str(), "edit" | "combobox")
+                    && !c.password
+                    && c.value.as_deref().is_some_and(|v| !v.trim().is_empty())
+            };
+            let fields: Vec<_> = view.controls.iter().filter(filled).collect();
+            let f = fields
+                .iter()
+                .find(|c| c.focused)
+                .or_else(|| (fields.len() == 1).then(|| &fields[0]))?;
+            f.value.as_deref().map(|v| v.trim().to_owned())
+        }
+        Action::Type { text, control, .. } => {
+            let (line, _) = text.split_once('\n')?;
+            let c = field(Some(*control))?;
+            let line = line.trim();
+            Some(if line.is_empty() {
+                c.value.clone().unwrap_or_default().trim().to_owned()
+            } else {
+                line.to_owned()
+            })
+        }
+        _ => None,
+    }
+}
+
+/// A command line sent from a field: a program that runs code or changes
+/// the system, or a file that runs when opened.
+fn runs_a_command(text: &str) -> Option<String> {
+    let first = text
+        .split_whitespace()
+        .next()?
+        .trim_matches('"')
+        .to_lowercase();
+    let name = first.rsplit(['\\', '/']).next().unwrap_or(&first);
+    let stem = name.strip_suffix(".exe").unwrap_or(name);
+    // Arguments that read as a command's: a switch, a drive or a path
+    // ("shutdown /s", "format C:"), not words ("format a table").
+    let args = text
+        .split_whitespace()
+        .skip(1)
+        .any(|t| t.starts_with('/') || t.starts_with('-') || t.contains(':') || t.contains('\\'));
+    let runs = RUNS.iter().any(|e| name.ends_with(e)) && !name.starts_with("http");
+    (runs || SHELL_PROGRAMS.contains(&stem) || (args && COMMANDS.contains(&stem)))
+        .then(|| format!("Run \"{}\"", short(text)))
+}
+
+/// The type names Windows shows for files that run code when opened.
+const RUN_TYPES: &[&str] = &[
+    "application",
+    "windows installer",
+    "batch file",
+    "command script",
+    "powershell script",
+    "vbscript",
+    "javascript file",
+    "windows script",
+    "registration entries",
+    "html application",
+    "screen saver",
+    "app installer",
+    "shortcut",
+];
+
+/// Opening control `id` (a double-click, or act open) runs code: its name
+/// ends in a runnable extension, or its details say so ("Type:
+/// Application"; Explorer hides extensions by default).
+fn opening_runs(id: u32, view: &View) -> Option<String> {
+    let c = view.control(id)?;
+    let n = c.name.trim().to_lowercase();
+    if RUNS.iter().any(|e| n.ends_with(e)) {
+        return Some(format!("Open \"{}\", which runs a program", short(&c.name)));
+    }
+    let tag = format!("[{id}] ");
+    let line = view
+        .text
+        .lines()
+        .find(|l| l.trim_start().starts_with(&tag))?;
+    let details = line.rsplit_once('(').map(|(_, d)| d.to_lowercase())?;
+    RUN_TYPES
+        .iter()
+        .find(|t| details.contains(*t))
+        .map(|t| format!("Open \"{}\" ({t}), which runs a program", short(&c.name)))
+}
+
 fn commit_word(name: &str) -> Option<&'static str> {
     COMMIT.iter().copied().find(|w| has_phrase(name, w))
 }
@@ -287,6 +472,10 @@ pub fn needs_yes(action: &Action, view: &View) -> Option<String> {
         let c = view.control(id)?;
         by_structure(c, verb, view).map(|why| format!("{what} {why}{place}"))
     };
+    // Text sent from a field (Enter, or a go button) that runs a command.
+    if let Some(r) = submitted(action, view).as_deref().and_then(runs_a_command) {
+        return Some(format!("{r}{place} (sent from a field)"));
+    }
     match action {
         Action::Act {
             control,
@@ -295,12 +484,28 @@ pub fn needs_yes(action: &Action, view: &View) -> Option<String> {
         } => on_control(*control, "Press").or_else(|| structural(*control, Some(verb), "Press")),
         Action::Act {
             control,
+            verb: Verb::Open,
+            ..
+        } => opening_runs(*control, view)
+            .map(|r| format!("{r}{place}"))
+            .or_else(|| on_control(*control, "Open"))
+            .or_else(|| structural(*control, None, "Open")),
+        Action::Act {
+            control,
             verb: verb @ Verb::SetText,
             ..
         } => structural(*control, Some(verb), "Change"),
         Action::Point {
             at: Spot::Control(c),
-            gesture: Gesture::Click | Gesture::DoubleClick,
+            gesture: Gesture::DoubleClick,
+            ..
+        } => opening_runs(*c, view)
+            .map(|r| format!("{r}{place}"))
+            .or_else(|| on_control(*c, "Click"))
+            .or_else(|| structural(*c, None, "Click")),
+        Action::Point {
+            at: Spot::Control(c),
+            gesture: Gesture::Click,
             ..
         } => on_control(*c, "Click").or_else(|| structural(*c, None, "Click")),
         // A click by position: Buddy can't tell what is under it for sure,
@@ -341,16 +546,41 @@ pub fn needs_yes(action: &Action, view: &View) -> Option<String> {
 /// not answering, the brain opened a made-up "benchform.com", a parked
 /// domain for sale). `goal` and `screen` are what the address is checked
 /// against.
-pub fn unvetted_web(action: &Action, goal: &str, screen: &str) -> Option<String> {
-    let Action::Open { what } = action else {
-        return None;
+pub fn unvetted_web(action: &Action, goal: &str, view: &View, screen: &str) -> Option<String> {
+    // Open treats only a full address as web; a typed field also takes a
+    // bare "example.com".
+    let typed = !matches!(action, Action::Open { .. });
+    let (w, screen) = match action {
+        Action::Open { what } => (what.trim().trim_matches('"').to_owned(), screen.to_owned()),
+        // An address typed into a field and sent with Enter (an address
+        // bar, a Run box): the field's own text doesn't vouch for itself.
+        _ => {
+            let s = submitted(action, view)?;
+            let rest = screen.replace(&s, "");
+            (s, rest)
+        }
     };
-    let w = what.trim().trim_matches('"');
-    let l = w.to_lowercase();
+    let bare = web_host(&w, typed)?;
+    let (goal, screen) = (goal.to_lowercase(), screen.to_lowercase());
+    if goal.contains(&bare) || screen.contains(&bare) {
+        return None;
+    }
+    Some(format!(
+        "Open the web address \"{}\", which you didn't give me",
+        short(&w)
+    ))
+}
+
+/// The host (with its port) a web address goes to, or None if `w` isn't
+/// one. `typed`: also a bare "example.com" or "10.0.0.5:8080/x", which an
+/// address bar takes but Open doesn't.
+pub fn web_host(w: &str, typed: bool) -> Option<String> {
+    let l = w.trim().trim_matches('"').to_lowercase();
     let rest = l
         .split_once("://")
         .map(|(_, r)| r)
-        .or_else(|| l.starts_with("www.").then_some(l.as_str()))?;
+        .or_else(|| l.starts_with("www.").then_some(l.as_str()))
+        .or_else(|| (typed && bare_domain(&l)).then_some(l.as_str()))?;
     let host = rest
         .split(['/', '?', '#'])
         .next()
@@ -359,17 +589,49 @@ pub fn unvetted_web(action: &Action, goal: &str, screen: &str) -> Option<String>
         .next()
         .unwrap_or("");
     let bare = host.strip_prefix("www.").unwrap_or(host);
-    if bare.is_empty() {
-        return None;
+    (!bare.is_empty()).then(|| bare.to_owned())
+}
+
+/// "example.com" or "example.com/page" typed bare: one word, a dot, and a
+/// last label of letters that isn't a common file extension.
+fn bare_domain(l: &str) -> bool {
+    const FILES: &[&str] = &[
+        "txt", "csv", "md", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "json", "xml",
+        "png", "jpg", "jpeg", "gif", "log", "html", "htm", "zip", "rar", "py", "rs", "js", "ts",
+        "exe", "msi", "bat", "cmd", "ps1", "ini", "cfg", "toml", "yaml", "yml", "mp3", "mp4",
+        "wav", "lnk", "rtf", "odt", "bmp", "svg", "dll", "sys", "c", "h", "cpp", "java",
+    ];
+    if l.contains(char::is_whitespace) || l.contains('\\') {
+        return false;
     }
-    let (goal, screen) = (goal.to_lowercase(), screen.to_lowercase());
-    if goal.contains(bare) || screen.contains(bare) {
-        return None;
+    let host = l.split('/').next().unwrap_or("");
+    // A port ("localhost:8080", "10.0.0.5:3000"); any other colon (a drive,
+    // "C:") is not an address.
+    let host = match host.split_once(':') {
+        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            if h == "localhost" {
+                return true;
+            }
+            h
+        }
+        Some(_) => return false,
+        None => host,
+    };
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() == 4
+        && labels
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 3 && p.chars().all(|c| c.is_ascii_digit()))
+    {
+        return true;
     }
-    Some(format!(
-        "Open the web address \"{}\", which you didn't give me",
-        short(w)
-    ))
+    let Some((head, tld)) = host.rsplit_once('.') else {
+        return false;
+    };
+    !head.is_empty()
+        && (2..=24).contains(&tld.len())
+        && tld.chars().all(|c| c.is_ascii_alphabetic())
+        && !FILES.contains(&tld)
 }
 
 /// Apps where Enter runs a command.
@@ -515,31 +777,69 @@ mod tests {
         let open = |w: &str| Action::Open { what: w.into() };
         let goal = "Look up the weather on weather.example.org";
         assert_eq!(
-            unvetted_web(&open("https://weather.example.org/today"), goal, ""),
+            unvetted_web(
+                &open("https://weather.example.org/today"),
+                goal,
+                &View::default(),
+                ""
+            ),
             None
         );
         assert_eq!(
-            unvetted_web(&open("https://www.weather.example.org"), goal, ""),
+            unvetted_web(
+                &open("https://www.weather.example.org"),
+                goal,
+                &View::default(),
+                ""
+            ),
             None
         );
         assert_eq!(
-            unvetted_web(&open("https://news.site/a"), "read it", "link: news.site/a"),
+            unvetted_web(
+                &open("https://news.site/a"),
+                "read it",
+                &View::default(),
+                "link: news.site/a"
+            ),
             None
         );
         assert!(
             unvetted_web(
                 &open("https://benchform.com"),
                 "turn on Express shipping",
+                &View::default(),
                 "Bench Form"
             )
             .is_some()
         );
-        assert!(unvetted_web(&open("www.guess.net"), "find it", "").is_some());
+        assert!(unvetted_web(&open("www.guess.net"), "find it", &View::default(), "").is_some());
         // The host is what counts, not a name in the path or before an @.
-        assert!(unvetted_web(&open("https://evil.test/weather.example.org"), goal, "").is_some());
-        assert!(unvetted_web(&open("https://weather.example.org@evil.test/"), goal, "").is_some());
-        assert_eq!(unvetted_web(&open(r"C:\notes\plan.txt"), "x", ""), None);
-        assert_eq!(unvetted_web(&open("Calculator"), "x", ""), None);
+        assert!(
+            unvetted_web(
+                &open("https://evil.test/weather.example.org"),
+                goal,
+                &View::default(),
+                ""
+            )
+            .is_some()
+        );
+        assert!(
+            unvetted_web(
+                &open("https://weather.example.org@evil.test/"),
+                goal,
+                &View::default(),
+                ""
+            )
+            .is_some()
+        );
+        assert_eq!(
+            unvetted_web(&open(r"C:\notes\plan.txt"), "x", &View::default(), ""),
+            None
+        );
+        assert_eq!(
+            unvetted_web(&open("Calculator"), "x", &View::default(), ""),
+            None
+        );
     }
     use crate::action::ExpectSpec;
     use crate::world::Control;
@@ -921,6 +1221,170 @@ mod tests {
         assert!(needs_yes(&press(1), &v).is_some());
         let v = view(vec![("button", "Block", false)], &["Block this person?"]);
         assert!(needs_yes(&press(1), &v).is_some(), "blocking a person asks");
+    }
+
+    /// A field (a Run box, an address bar, a launcher, a search box) and
+    /// what Buddy sends from it with Enter.
+    fn field(name: &str, value: &str, class: Option<&str>) -> View {
+        let mut v = view(vec![("combobox", name, true)], &[]);
+        v.controls[0].value = Some(value.into());
+        v.window_class = class.map(str::to_owned);
+        v.text = format!("[1] combobox \"{name}\" = \"{value}\"");
+        v
+    }
+
+    #[test]
+    fn a_command_sent_from_any_field_waits_for_a_yes() {
+        let keys = |k: &str| Action::Keys {
+            keys: k.into(),
+            expect: ExpectSpec::none(),
+        };
+        let typed = |t: &str| Action::Type {
+            control: 1,
+            text: t.into(),
+            expect: ExpectSpec::none(),
+        };
+        let run = Some("#32770");
+        for (value, k) in [
+            ("cmd", "enter"),
+            ("powershell -c Remove-Item x", "enter"),
+            ("C:\\temp\\setup.exe", "enter"),
+            ("", "c m d enter"),
+            ("shutdown /s /t 0", "enter"),
+            ("regedit", "enter"),
+        ] {
+            assert!(
+                needs_yes(&keys(k), &field("Open:", value, run)).is_some(),
+                "{value} {k}"
+            );
+        }
+        assert!(needs_yes(&typed("cmd /c del x\n"), &field("Search", "", None)).is_some());
+        // Ordinary things sent from a field don't ask.
+        for value in [
+            "notepad",
+            "calc",
+            "weather in Lahore",
+            "format a table in Word",
+            "net income 2024",
+        ] {
+            assert_eq!(
+                needs_yes(&keys("enter"), &field("Search", value, None)),
+                None,
+                "{value}"
+            );
+        }
+        assert_eq!(
+            needs_yes(&typed("Ada Lovelace\n"), &field("Name", "", None)),
+            None
+        );
+    }
+
+    #[test]
+    fn an_address_typed_into_a_field_is_checked_like_an_opened_one() {
+        let keys = Action::Keys {
+            keys: "enter".into(),
+            expect: ExpectSpec::none(),
+        };
+        let goal = "check the weather on weather.example.org";
+        let check = |value: &str, goal: &str| {
+            let v = field("Address and search bar", value, None);
+            let screen = v.text.clone();
+            unvetted_web(&keys, goal, &v, &screen)
+        };
+        // The field's own text doesn't vouch for the address in it.
+        assert!(check("evil.test", goal).is_some());
+        assert!(check("https://evil.test/login", goal).is_some());
+        assert!(check("www.guess.net", goal).is_some());
+        assert_eq!(check("weather.example.org", goal), None);
+        assert_eq!(check("https://weather.example.org/today", goal), None);
+        // Not addresses: a search, a file name.
+        assert_eq!(check("weather in Lahore", goal), None);
+        assert_eq!(check("notes.txt", goal), None);
+        assert!(check("10.0.0.5:8080/admin", goal).is_some());
+        assert!(check("localhost:3000", goal).is_some());
+        assert_eq!(check(r"C:\notes", goal), None);
+        assert_eq!(check("C:/notes", goal), None);
+        // The page the person started on vouches for its own address.
+        let v = field("Address", "127.0.0.1:5000/products", None);
+        let screen = format!("[1] edit \"Address\" = \"127.0.0.1:5000/\"\n{}", v.text);
+        assert_eq!(
+            unvetted_web(&keys, "find the cheapest item", &v, &screen),
+            None
+        );
+        let typed = Action::Type {
+            control: 1,
+            text: "made-up-shop.com\n".into(),
+            expect: ExpectSpec::none(),
+        };
+        let v = field("Address", "", None);
+        assert!(unvetted_web(&typed, "buy a kettle", &v, &v.text.clone()).is_some());
+        assert_eq!(
+            unvetted_web(
+                &Action::Open {
+                    what: "Paint.NET".into()
+                },
+                "x",
+                &View::default(),
+                ""
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn opening_an_item_that_runs_a_program_waits_for_a_yes() {
+        let open = |c: u32| Action::Act {
+            control: c,
+            verb: Verb::Open,
+            text: None,
+            expect: ExpectSpec::none(),
+        };
+        let mut v = view(
+            vec![
+                ("list_item", "setup", false),
+                ("list_item", "Archive", false),
+                ("list_item", "notes", false),
+                ("list_item", "tool.exe", false),
+            ],
+            &[],
+        );
+        v.text = "[1] list_item \"setup\" (Type: Application; Size: 2 MB)\n\
+                  [2] list_item \"Archive\" (Type: File folder)\n\
+                  [3] list_item \"notes\" (Type: Text Document; Size: 1 KB)\n\
+                  [4] list_item \"tool.exe\""
+            .into();
+        assert!(needs_yes(&open(1), &v).is_some(), "an application");
+        assert!(needs_yes(&open(4), &v).is_some(), "an .exe by name");
+        assert_eq!(needs_yes(&open(2), &v), None, "a folder");
+        assert_eq!(needs_yes(&open(3), &v), None, "a text file");
+        let dbl = Action::Point {
+            at: Spot::Control(1),
+            gesture: Gesture::DoubleClick,
+            expect: ExpectSpec::none(),
+        };
+        assert!(needs_yes(&dbl, &v).is_some(), "a double-click on it too");
+    }
+
+    #[test]
+    fn a_go_button_sends_the_field_like_enter() {
+        let mut v = view(
+            vec![
+                ("combobox", "Open:", false),
+                ("button", "OK", false),
+                ("button", "Cancel", false),
+            ],
+            &["Type the name of a program, folder, document, or Internet resource."],
+        );
+        v.window_class = Some("#32770".into());
+        v.controls[0].value = Some("cmd".into());
+        let r = needs_yes(&press(2), &v).expect("OK runs cmd");
+        assert!(r.contains("cmd"), "{r}");
+        assert_eq!(needs_yes(&press(3), &v), None, "Cancel");
+        v.controls[0].value = Some("notepad".into());
+        assert_eq!(needs_yes(&press(2), &v), None, "OK on an ordinary program");
+        v.controls[0].value = Some("guessed-shop.com".into());
+        let screen = v.text.clone();
+        assert!(unvetted_web(&press(2), "buy a kettle", &v, &screen).is_some());
     }
 
     fn view(controls: Vec<(&str, &str, bool)>, texts: &[&str]) -> View {

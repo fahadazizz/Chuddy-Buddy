@@ -34,6 +34,10 @@ pub enum Verb {
     Toggle,
     SetChecked(bool),
     Select,
+    /// What a double-click does to an item: a folder or a file opens, a
+    /// mail opens. On something with no such action (a tree node, a menu),
+    /// it expands.
+    Open,
     Expand,
     Collapse,
     /// Replaces the whole value. Never into password fields.
@@ -48,6 +52,7 @@ impl Verb {
             Verb::Press => "be pressed",
             Verb::Toggle | Verb::SetChecked(_) => "be toggled",
             Verb::Select => "be selected",
+            Verb::Open => "be opened",
             Verb::Expand => "be expanded",
             Verb::Collapse => "be collapsed",
             Verb::SetText(_) => "take text",
@@ -528,6 +533,24 @@ fn run(
                     || "not selected".into(),
                 ),
             ))
+        }
+        Verb::Open => {
+            if a.invoke {
+                let p: IUIAutomationInvokePattern = pattern(e, UIA_InvokePatternId)?;
+                // SAFETY: live pattern call.
+                let check = call(|| unsafe { p.Invoke() })?.unwrap_or(Check::NoReadBack);
+                Ok((Method::Invoke, check))
+            } else if a.expand {
+                run(uia, e, before, &Verb::Expand)
+            } else if before.default_action {
+                let p: IUIAutomationLegacyIAccessiblePattern =
+                    pattern(e, UIA_LegacyIAccessiblePatternId)?;
+                // SAFETY: live pattern call.
+                let check = call(|| unsafe { p.DoDefaultAction() })?.unwrap_or(Check::NoReadBack);
+                Ok((Method::DefaultAction, check))
+            } else {
+                Err(unsupported(verb))
+            }
         }
         Verb::Expand | Verb::Collapse => {
             if !a.expand {

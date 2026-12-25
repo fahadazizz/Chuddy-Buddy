@@ -119,6 +119,7 @@ pub enum Verb {
     Press,
     Toggle,
     Select,
+    Open,
     Expand,
     Collapse,
     Focus,
@@ -132,7 +133,8 @@ impl Verb {
             "press" | "invoke" | "click" => Self::Press,
             "toggle" | "check" | "uncheck" => Self::Toggle,
             "select" => Self::Select,
-            "expand" | "open" => Self::Expand,
+            "open" | "double_click" => Self::Open,
+            "expand" => Self::Expand,
             "collapse" | "close" => Self::Collapse,
             "focus" => Self::Focus,
             "scroll_into_view" => Self::ScrollIntoView,
@@ -146,6 +148,7 @@ impl Verb {
             Self::Press => "press",
             Self::Toggle => "toggle",
             Self::Select => "select",
+            Self::Open => "open",
             Self::Expand => "expand",
             Self::Collapse => "collapse",
             Self::Focus => "focus",
@@ -443,9 +446,9 @@ pub fn declarations() -> Vec<Value> {
     let c = json!({"type": "integer", "description": "The control's number."});
     let s = json!({"type": "string"});
     vec![
-        json!({"name": "act", "description": "Use a numbered control as its app intends. press does what one click does: a list item is selected, not opened (to open one, double-click it with point, or use open).",
+        json!({"name": "act", "description": "Use a numbered control as its app intends. press does what one click does: a list item is selected, not opened. open does what a double-click does: a folder, file or message opens (check the window title or contents changed before you rely on it).",
             "parameters": {"type": "object", "properties": {"control": c, "name": m,
-                "verb": {"type": "string", "enum": ["press", "toggle", "select", "expand", "collapse", "focus", "scroll_into_view", "set_text"]},
+                "verb": {"type": "string", "enum": ["press", "open", "toggle", "select", "expand", "collapse", "focus", "scroll_into_view", "set_text"]},
                 "text": {"type": "string", "description": "For set_text: the whole new value."},
                 "expect": e, "note": n}, "required": ["control", "name", "verb", "expect"]}}),
         json!({"name": "type_text", "description": "Type at the caret of a numbered field; a final new line presses Enter.",

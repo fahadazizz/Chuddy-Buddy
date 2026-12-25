@@ -251,8 +251,15 @@ pub fn changes(before: &Observation, after: &Observation) -> Changes {
     };
     match (&before.window, &after.window) {
         (Some(b), Some(a)) if b.handle != a.handle => {
+            // An untitled window says what kind it is (its class and size),
+            // so it can be told from an app's real window.
+            let kind = if a.title.trim().is_empty() {
+                format!(", untitled {} {}x{}", a.class, a.rect.w, a.rect.h)
+            } else {
+                String::new()
+            };
             c.window = Some(format!(
-                "now in front: {:?} ({})",
+                "now in front: {:?} ({}{kind})",
                 a.title,
                 a.process.as_deref().unwrap_or("?")
             ));

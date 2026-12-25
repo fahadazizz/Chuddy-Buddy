@@ -240,6 +240,7 @@ pub async fn run(
     let mut acted_last = false;
     let mut last_progress_line = started;
     let mut person_used = false;
+    let mut start_screen = String::new();
 
     world.set_goal(goal);
     let end = 'task: loop {
@@ -281,6 +282,11 @@ pub async fn run(
             Ok(v) => v,
             Err(e) => break End::Blind { error: e },
         };
+        // The screen the person handed over: the addresses on it are
+        // theirs (an address Buddy types later is checked against it).
+        if start_screen.is_empty() {
+            start_screen = screen_text(&view);
+        }
         if std::mem::take(&mut acted_last) {
             let seen = screens_after_action.entry(view.text.clone()).or_default();
             *seen += 1;
@@ -495,7 +501,14 @@ pub async fn run(
             continue;
         }
         if let Some(readback) = consent::needs_yes(&action, &view)
-            .or_else(|| consent::unvetted_web(&action, goal, &screen_text(&view)))
+            .or_else(|| {
+                consent::unvetted_web(
+                    &action,
+                    goal,
+                    &view,
+                    &format!("{start_screen}\n{}", screen_text(&view)),
+                )
+            })
             .or_else(|| world.needs_yes(&action))
         {
             let yes = person.confirm(&readback).await;
