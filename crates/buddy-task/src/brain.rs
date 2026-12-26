@@ -140,6 +140,25 @@ pub trait Brain: Send + Sync {
     /// instructions, no task history, answering only whether the screen
     /// shows the goal met.
     fn check<'a>(&'a self, req: &'a CheckRequest) -> BoxFut<'a, Result<Verdict, BrainError>>;
+    /// A general call with its own instructions and tools (the mind's plan
+    /// and work turns). A brain that can't take one says so.
+    fn think<'a>(&'a self, t: &'a Thought) -> BoxFut<'a, Result<StepAnswer, BrainError>> {
+        let _ = t;
+        Box::pin(async {
+            Err(BrainError::Failed(
+                "this brain takes no general calls".into(),
+            ))
+        })
+    }
+}
+
+/// One general call: instructions, tools, the request text and an image.
+#[derive(Debug, Clone, Default)]
+pub struct Thought {
+    pub system: String,
+    pub tools: Vec<Value>,
+    pub text: String,
+    pub image: Option<Vec<u8>>,
 }
 
 /// The instructions for checking a "done", apart from the ones that act.

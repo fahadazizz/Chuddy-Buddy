@@ -171,6 +171,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "buddy-core",
+ "buddy-memory",
  "buddy-see",
  "buddy-voice",
  "buddy-win",

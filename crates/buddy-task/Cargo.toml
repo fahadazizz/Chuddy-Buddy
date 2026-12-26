@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 base64 = "0.23.1"
 buddy-core = { version = "0.1.0", path = "../buddy-core" }
+buddy-memory = { version = "0.1.0", path = "../buddy-memory" }
 buddy-see = { version = "0.1.0", path = "../buddy-see" }
 buddy-voice = { version = "0.1.0", path = "../buddy-voice" }
 buddy-win = { version = "0.1.0", path = "../buddy-win" }

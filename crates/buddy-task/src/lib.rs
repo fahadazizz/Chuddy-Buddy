@@ -9,12 +9,14 @@ pub mod brain;
 pub mod brains;
 pub mod consent;
 pub mod engine;
+pub mod mind;
 pub mod real;
 pub mod world;
 
 pub use action::{Action, Call, ExpectSpec};
-pub use brain::{Brain, BrainError, CheckRequest, StepAnswer, StepRequest, Verdict};
+pub use brain::{Brain, BrainError, CheckRequest, StepAnswer, StepRequest, Thought, Verdict};
 pub use engine::{End, Limits, Person, StepLog, TaskReport, run};
+pub use mind::{MindLimits, run_mind};
 pub use world::{Control, Performed, View, World};
 
 use std::future::Future;

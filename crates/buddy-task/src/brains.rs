@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use crate::BoxFut;
 use crate::action;
 use crate::brain::{
-    Brain, BrainError, CHECK_SYSTEM, CheckRequest, SYSTEM, StepAnswer, StepRequest, Verdict,
-    read_verdict, verdict_tool,
+    Brain, BrainError, CHECK_SYSTEM, CheckRequest, SYSTEM, StepAnswer, StepRequest, Thought,
+    Verdict, read_verdict, verdict_tool,
 };
 
 /// A Live model as the brain: a fresh connection per step (so its context
@@ -58,6 +58,13 @@ impl Brain for LiveBrain {
             )
             .await
             .map(read_verdict)
+        })
+    }
+
+    fn think<'a>(&'a self, t: &'a Thought) -> BoxFut<'a, Result<StepAnswer, BrainError>> {
+        Box::pin(async move {
+            self.ask(&t.system, t.tools.clone(), &t.text, t.image.as_deref())
+                .await
         })
     }
 }
@@ -169,6 +176,13 @@ impl Brain for InteractionsBrain {
             )
             .await
             .map(read_verdict)
+        })
+    }
+
+    fn think<'a>(&'a self, t: &'a Thought) -> BoxFut<'a, Result<StepAnswer, BrainError>> {
+        Box::pin(async move {
+            self.ask(&t.system, t.tools.clone(), &t.text, t.image.as_deref())
+                .await
         })
     }
 }

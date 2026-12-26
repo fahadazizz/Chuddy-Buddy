@@ -736,7 +736,7 @@ async fn conclude(
 /// screen. A done is accepted only when it says the screen shows the goal
 /// met; a failed check is no confirmation (seen live: "done: the file does
 /// not exist", backed by "7 items" on screen).
-async fn confirm_done(
+pub(crate) async fn confirm_done(
     brain: &dyn Brain,
     goal: &str,
     summary: &str,
@@ -804,7 +804,7 @@ async fn ask_brain(
 }
 
 /// The look as the brain reads it, with the other open windows.
-fn screen_text(view: &View) -> String {
+pub(crate) fn screen_text(view: &View) -> String {
     let mut s = view.text.clone();
     if !view.windows.is_empty() {
         if !s.ends_with('\n') {
@@ -828,7 +828,7 @@ fn screen_text(view: &View) -> String {
 }
 
 /// Rules no brain can talk Buddy out of.
-fn refuse(action: &Action, view: &View) -> Option<String> {
+pub(crate) fn refuse(action: &Action, view: &View) -> Option<String> {
     if view.private
         && !matches!(
             action,
@@ -870,7 +870,7 @@ fn refuse(action: &Action, view: &View) -> Option<String> {
 /// The brain names the control it means; a number that points at a
 /// different control is a slip (seen live: "press One" sent as Two's
 /// number), refused so it is never clicked.
-fn misnamed(action: &Action, named: Option<&str>, view: &View) -> Option<String> {
+pub(crate) fn misnamed(action: &Action, named: Option<&str>, view: &View) -> Option<String> {
     let id = action.control()?;
     let c = view.control(id)?;
     let Some(n) = named.map(str::trim).filter(|n| !n.is_empty()) else {
@@ -900,7 +900,7 @@ fn misnamed(action: &Action, named: Option<&str>, view: &View) -> Option<String>
 /// ("\"old-log\" is gone") holds only for a removal Buddy itself saw, of an
 /// item not on the screen now: quoted text being present is the opposite of
 /// it. Any other evidence must be on the screen.
-fn backed(evidence: &str, view: &View, gone: &[String]) -> bool {
+pub(crate) fn backed(evidence: &str, view: &View, gone: &[String]) -> bool {
     if claims_removal(evidence) {
         removal_seen(evidence, view, gone)
     } else {
@@ -936,7 +936,7 @@ fn claims_removal(evidence: &str) -> bool {
 
 /// A summary in which Buddy says it didn't manage the goal (first person:
 /// "I couldn't", "I was unable"), not one reporting a failure it read.
-fn says_it_failed(summary: &str) -> bool {
+pub(crate) fn says_it_failed(summary: &str) -> bool {
     let s = one_space(&summary.to_lowercase().replace('\u{2019}', "'"));
     [
         "i was unable",
@@ -1204,7 +1204,7 @@ pub fn describe(action: &Action, view: &View) -> String {
     }
 }
 
-fn clip(s: &str, n: usize) -> String {
+pub(crate) fn clip(s: &str, n: usize) -> String {
     if s.chars().count() > n {
         format!("{}…", s.chars().take(n).collect::<String>())
     } else {
