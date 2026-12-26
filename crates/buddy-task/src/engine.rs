@@ -835,7 +835,7 @@ pub(crate) fn refuse(action: &Action, view: &View) -> Option<String> {
     if view.private
         && !matches!(
             action,
-            Action::Open { .. } | Action::Switch { .. } | Action::Wait { .. }
+            Action::Open { .. } | Action::Switch { .. } | Action::Wait { .. } | Action::Run { .. }
         )
     {
         return Some("the window in front is private".into());
@@ -1199,6 +1199,7 @@ pub fn describe(action: &Action, view: &View) -> String {
                 .unwrap_or_default()
         ),
         Action::Open { what } => format!("open \"{what}\""),
+        Action::Run { command, .. } => format!("run `{}`", clip(command, 200)),
         Action::Switch { window } => format!("switch to \"{window}\""),
         Action::Wait { seconds, .. } => format!("wait up to {seconds} s"),
         Action::Ask { question } => format!("ask \"{question}\""),

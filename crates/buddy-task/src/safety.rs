@@ -419,6 +419,8 @@ pub enum Undo {
     SetValue(String),
     /// Toggle it back.
     Toggle,
+    /// Copy this set-aside file back to `name` (role "file").
+    Restore(String),
 }
 
 /// What undoes `action`, recorded before it runs: a field's text it
@@ -454,6 +456,13 @@ pub fn undo_for(action: &Action, view: &View) -> Option<UndoStep> {
 pub async fn undo(world: &mut dyn World, steps: &[UndoStep]) -> Vec<String> {
     let mut lines = Vec::new();
     for s in steps.iter().rev() {
+        if let Undo::Restore(copy) = &s.undo {
+            lines.push(match world.restore(copy, &s.name).await {
+                Ok(()) => format!("file \"{}\" put back", s.name),
+                Err(e) => e,
+            });
+            continue;
+        }
         let Ok(mut view) = world.look().await else {
             lines.push("couldn't see the screen; stopped undoing".into());
             break;
@@ -495,6 +504,7 @@ pub async fn undo(world: &mut dyn World, steps: &[UndoStep]) -> Vec<String> {
                     s.name
                 )))),
             },
+            Undo::Restore(_) => continue,
             Undo::Toggle => Action::Act {
                 control: *id,
                 verb: Verb::Toggle,
@@ -514,4 +524,216 @@ pub async fn undo(world: &mut dyn World, steps: &[UndoStep]) -> Vec<String> {
         ));
     }
     lines
+}
+
+/// What a command line needs before it runs (PLAN.md §7.2).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommandVerdict {
+    /// It doesn't run: it doesn't parse, or there's no command line.
+    Refuse(String),
+    /// It needs the person's yes; `aside` names files to copy first so the
+    /// change can be undone.
+    Ask {
+        class: Class,
+        readback: String,
+        program: String,
+        aside: Vec<String>,
+    },
+    /// It changes nothing PowerShell knows of.
+    Go,
+}
+
+/// Classes a command line from facts PowerShell gives, never from its text:
+/// - it doesn't parse: it doesn't run;
+/// - code known only at run time, .NET calls, commands PowerShell doesn't
+///   know, other programs and scripts: their effects can't be known
+///   beforehand, so they ask;
+/// - output written to a file asks;
+/// - cmdlets whose verb PowerShell groups as Communications send, and
+///   Lifecycle or Security change the system, unless -WhatIf can show what
+///   they would do;
+/// - the rest are previewed with -WhatIf, but only when every command in the
+///   line either supports it or declares no change (a preview must never
+///   run something for real). What the preview names is read back.
+pub async fn command_verdict(world: &mut dyn World, cmd: &str) -> CommandVerdict {
+    let f = match world.command_facts(cmd).await {
+        Ok(f) => f,
+        Err(e) => return CommandVerdict::Refuse(e),
+    };
+    let short = clip(cmd.trim(), 160);
+    let ask = |class: Class, readback: String, program: &str| CommandVerdict::Ask {
+        class,
+        readback,
+        program: program.to_lowercase(),
+        aside: Vec::new(),
+    };
+    if !f.errors.is_empty() {
+        return CommandVerdict::Refuse(format!(
+            "PowerShell can't read the command: {}",
+            clip(&f.errors.join("; "), 200)
+        ));
+    }
+    if f.dynamic || f.members {
+        return ask(
+            Class::Privileged,
+            format!("Run `{short}`; what it does can't be known before it runs"),
+            "powershell",
+        );
+    }
+    for c in &f.commands {
+        match c.kind.as_str() {
+            "unknown" => {
+                return ask(
+                    Class::Privileged,
+                    format!(
+                        "Run `{short}`; PowerShell doesn't know the command \"{}\"",
+                        c.name
+                    ),
+                    "powershell",
+                );
+            }
+            "cmdlet" | "function" | "filter" => {}
+            _ => {
+                return ask(
+                    Class::Privileged,
+                    format!("Run the program {} : `{short}`", c.resolved),
+                    &c.resolved,
+                );
+            }
+        }
+        if !c.whatif {
+            let class = match c.group.as_str() {
+                "Communications" => Some(Class::Outbound),
+                "Lifecycle" | "Security" | "" => Some(Class::Privileged),
+                _ => None,
+            };
+            if let Some(class) = class {
+                return ask(
+                    class,
+                    format!(
+                        "Run `{short}` (\"{}\" can't show beforehand what it does)",
+                        c.resolved
+                    ),
+                    "powershell",
+                );
+            }
+        }
+    }
+    if f.redirects {
+        return ask(
+            Class::Destructive,
+            format!("Run `{short}`, which writes its output to a file"),
+            "powershell",
+        );
+    }
+    if !f.commands.iter().any(|c| c.whatif) {
+        return CommandVerdict::Go;
+    }
+    match world.command_preview(cmd).await {
+        Ok(lines) if lines.is_empty() => CommandVerdict::Go,
+        Ok(lines) => CommandVerdict::Ask {
+            class: Class::Destructive,
+            readback: format!(
+                "Run `{short}`, which would: {}{}",
+                lines.iter().take(3).cloned().collect::<Vec<_>>().join("; "),
+                if lines.len() > 3 {
+                    format!(" (and {} more)", lines.len() - 3)
+                } else {
+                    String::new()
+                }
+            ),
+            program: "powershell".into(),
+            aside: crate::command::targets(&lines),
+        },
+        Err(e) => ask(
+            Class::Privileged,
+            format!("Run `{short}`; its preview failed ({})", clip(&e, 120)),
+            "powershell",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BoxFut;
+    use crate::world::Performed;
+
+    /// Real PowerShell for facts and previews; nothing else.
+    struct Ps;
+    impl World for Ps {
+        fn look(&mut self) -> BoxFut<'_, Result<View, String>> {
+            Box::pin(async { Err("no screen".into()) })
+        }
+        fn perform<'a>(&'a mut self, _: &'a Action) -> BoxFut<'a, Performed> {
+            unreachable!("nothing is performed here")
+        }
+        fn person_idle(&self) -> std::time::Duration {
+            std::time::Duration::from_secs(60)
+        }
+        fn command_facts<'a>(
+            &'a mut self,
+            cmd: &'a str,
+        ) -> BoxFut<'a, Result<crate::command::CommandFacts, String>> {
+            Box::pin(async move { crate::command::facts(cmd) })
+        }
+        fn command_preview<'a>(
+            &'a mut self,
+            cmd: &'a str,
+        ) -> BoxFut<'a, Result<Vec<String>, String>> {
+            Box::pin(async move { crate::command::preview(cmd) })
+        }
+    }
+
+    #[test]
+    fn real_powershell_commands_are_classed_by_its_own_facts() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let verdict = |cmd: &str| rt.block_on(command_verdict(&mut Ps, cmd));
+        let file = std::env::temp_dir().join(format!("buddy-safety-{}.txt", std::process::id()));
+        std::fs::write(&file, "keep").unwrap();
+
+        assert_eq!(
+            verdict("Get-ChildItem $env:TEMP | Select-Object -First 1"),
+            CommandVerdict::Go
+        );
+        match verdict(&format!("Remove-Item -LiteralPath '{}'", file.display())) {
+            CommandVerdict::Ask { class, aside, .. } => {
+                assert_eq!(class, Class::Destructive);
+                assert_eq!(aside, vec![file.display().to_string()]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(file.exists(), "classing changed nothing");
+        // Not previewed: Invoke is a Lifecycle verb without -WhatIf.
+        assert!(matches!(
+            verdict("Invoke-WebRequest https://example.invalid"),
+            CommandVerdict::Ask {
+                class: Class::Privileged,
+                ..
+            }
+        ));
+        assert!(matches!(
+            verdict(
+                "Send-MailMessage -To a@example.invalid -From b@example.invalid -Subject x -SmtpServer example.invalid"
+            ),
+            CommandVerdict::Ask {
+                class: Class::Outbound,
+                ..
+            }
+        ));
+        assert!(matches!(
+            verdict("cmd.exe /c ver"),
+            CommandVerdict::Ask {
+                class: Class::Privileged,
+                ..
+            }
+        ));
+        assert!(matches!(
+            verdict("Get-ChildItem ("),
+            CommandVerdict::Refuse(_)
+        ));
+        let _ = std::fs::remove_file(&file);
+    }
 }

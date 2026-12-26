@@ -207,6 +207,11 @@ pub enum Action {
     Open {
         what: String,
     },
+    /// A PowerShell command, run as the person (PLAN.md §7.2).
+    Run {
+        command: String,
+        expect: ExpectSpec,
+    },
     Switch {
         window: String,
     },
@@ -247,7 +252,8 @@ impl Action {
             | Self::Type { expect, .. }
             | Self::Keys { expect, .. }
             | Self::Point { expect, .. }
-            | Self::Wait { expect, .. } => Some(expect),
+            | Self::Wait { expect, .. }
+            | Self::Run { expect, .. } => Some(expect),
             _ => None,
         }
     }
@@ -279,6 +285,7 @@ impl Action {
                 until,
             } => format!("scroll {control:?} {down} {until:?}"),
             Self::Open { what } => format!("open {}", what.to_lowercase()),
+            Self::Run { command, .. } => format!("run {}", command.trim()),
             Self::Switch { window } => format!("switch {}", window.to_lowercase()),
             Self::Wait { .. } => "wait".into(),
             Self::Ask { question } => format!("ask {question}"),
@@ -389,6 +396,10 @@ pub fn parse(name: &str, args: &Value) -> Result<Call, String> {
         },
         "open" => Action::Open {
             what: need("what")?,
+        },
+        "run" => Action::Run {
+            command: need("command")?,
+            expect: expect(),
         },
         "switch_window" => Action::Switch {
             window: need("window")?,

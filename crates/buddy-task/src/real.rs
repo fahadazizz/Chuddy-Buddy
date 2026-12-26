@@ -275,6 +275,63 @@ fn refused(reason: impl Into<String>) -> Performed {
     }
 }
 
+/// Runs a command (PLAN.md §7.2): its prediction holds when it exits 0 and,
+/// if it said what would appear, that is in the output. The output is the
+/// summary, which the mind gives the brain as data.
+async fn run_command(command: &str, expect: &ExpectSpec) -> Performed {
+    let cmd = command.to_owned();
+    let ran = tokio::task::spawn_blocking(move || {
+        crate::command::run(&cmd, std::time::Duration::from_secs(120))
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    let r = match ran {
+        Ok(r) => r,
+        Err(e) => return refused(e),
+    };
+    let summary = format!(
+        "exit code {}{}; output:\n{}",
+        r.exit,
+        if r.timed_out {
+            " (ended after 2 minutes)"
+        } else {
+            ""
+        },
+        if r.output.trim().is_empty() {
+            "(none)"
+        } else {
+            r.output.trim_end()
+        }
+    );
+    let wanted = match &expect.expect {
+        Some(hands::Expect::Appears(p)) => Some(p.clone()),
+        _ => None,
+    };
+    let changes = Changes {
+        text_appeared: vec![format!("command output ({} characters)", r.output.len())],
+        ..Default::default()
+    };
+    let outcome = match (&wanted, r.exit == 0 && !r.timed_out) {
+        (Some(p), true) if has_phrase(&r.output, p) => Outcome::Verified {
+            how: format!("the output shows \"{p}\""),
+            changes,
+        },
+        (None, true) => Outcome::Verified {
+            how: "it ran and exited with code 0".into(),
+            changes,
+        },
+        (Some(p), true) => Outcome::Unexpected {
+            wanted: format!("\"{p}\" in the output"),
+            changes,
+        },
+        (_, false) => Outcome::Unexpected {
+            wanted: "exit code 0".into(),
+            changes,
+        },
+    };
+    Performed { outcome, summary }
+}
+
 impl World for RealWorld {
     fn set_goal(&mut self, goal: &str) {
         self.goal = goal.to_owned();
@@ -402,6 +459,56 @@ impl World for RealWorld {
                 program,
             ));
             p
+        })
+    }
+
+    fn command_facts<'a>(
+        &'a mut self,
+        cmd: &'a str,
+    ) -> BoxFut<'a, Result<crate::command::CommandFacts, String>> {
+        let cmd = cmd.to_owned();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || crate::command::facts(&cmd))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+        })
+    }
+
+    fn command_preview<'a>(&'a mut self, cmd: &'a str) -> BoxFut<'a, Result<Vec<String>, String>> {
+        let cmd = cmd.to_owned();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || crate::command::preview(&cmd))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+        })
+    }
+
+    fn set_aside<'a>(&'a mut self, paths: &'a [String]) -> BoxFut<'a, Vec<(String, String)>> {
+        let paths = paths.to_vec();
+        Box::pin(async move {
+            let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+                return Vec::new();
+            };
+            let dir = std::path::PathBuf::from(base)
+                .join("Buddy")
+                .join("undo")
+                .join(buddy_memory::now().to_string());
+            tokio::task::spawn_blocking(move || crate::command::set_aside(&paths, &dir))
+                .await
+                .unwrap_or_default()
+        })
+    }
+
+    fn restore<'a>(
+        &'a mut self,
+        copy: &'a str,
+        original: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        let (c, o) = (copy.to_owned(), original.to_owned());
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || crate::command::restore(&c, &o))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
         })
     }
 
@@ -713,6 +820,7 @@ impl RealWorld {
                 }
             }
             Action::Open { what } => self.open(before, what).await,
+            Action::Run { command, expect } => run_command(command, expect).await,
             Action::Switch { window } => self.switch(before, window).await,
             Action::Wait { expect, seconds } => self.wait(before, expect, *seconds).await,
             Action::Ask { .. } | Action::Done { .. } | Action::Cannot { .. } => {

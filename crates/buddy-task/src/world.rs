@@ -84,4 +84,30 @@ pub trait World: Send {
     /// The task's goal, told once at its start (to say, for one, that the
     /// window it names is private).
     fn set_goal(&mut self, _goal: &str) {}
+    /// What a command line is made of, from PowerShell's parser (runs
+    /// nothing). A world without a command line says so.
+    fn command_facts<'a>(
+        &'a mut self,
+        _cmd: &'a str,
+    ) -> BoxFut<'a, Result<crate::command::CommandFacts, String>> {
+        Box::pin(async { Err("there is no command line here".into()) })
+    }
+    /// What a command would change, from PowerShell's -WhatIf (changes
+    /// nothing).
+    fn command_preview<'a>(&'a mut self, _cmd: &'a str) -> BoxFut<'a, Result<Vec<String>, String>> {
+        Box::pin(async { Err("there is no command line here".into()) })
+    }
+    /// Copies files about to change, to put them back on undo: (original,
+    /// copy) pairs.
+    fn set_aside<'a>(&'a mut self, _paths: &'a [String]) -> BoxFut<'a, Vec<(String, String)>> {
+        Box::pin(async { Vec::new() })
+    }
+    /// Puts a set-aside copy back.
+    fn restore<'a>(
+        &'a mut self,
+        _copy: &'a str,
+        _original: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Err("there is nothing to restore here".into()) })
+    }
 }

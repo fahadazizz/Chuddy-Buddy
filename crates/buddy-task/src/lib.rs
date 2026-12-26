@@ -7,6 +7,7 @@
 pub mod action;
 pub mod brain;
 pub mod brains;
+pub mod command;
 pub mod consent;
 pub mod engine;
 pub mod mind;
