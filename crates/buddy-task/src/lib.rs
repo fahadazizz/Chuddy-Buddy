@@ -11,6 +11,7 @@ pub mod consent;
 pub mod engine;
 pub mod mind;
 pub mod real;
+pub mod safety;
 pub mod world;
 
 pub use action::{Action, Call, ExpectSpec};

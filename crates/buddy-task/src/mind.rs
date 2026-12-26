@@ -11,18 +11,20 @@
 
 use std::time::Duration;
 
-use buddy_memory::{Ending, EpisodeStep, Memory, NewEpisode, Recall, SkillStatus, Use};
+use buddy_memory::{
+    Caution, Ending, EpisodeStep, Memory, NewEpisode, Permission, Recall, SkillStatus, Use,
+};
 use buddy_see::hands::{Changes, Outcome};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use crate::action::{self, Action};
 use crate::brain::{Brain, BrainError, StepAnswer, Thought};
-use crate::consent;
 use crate::engine::{
     End, Person, StepLog, TaskReport, backed, clip, confirm_done, describe, misnamed, refuse,
     says_it_failed, screen_text,
 };
+use crate::safety::{self, Class, UndoStep};
 use crate::world::{View, World};
 
 /// Per-task limits for the mind.
@@ -230,33 +232,6 @@ fn held(o: &Outcome) -> bool {
     matches!(o, Outcome::Verified { .. })
 }
 
-/// The interim consent gate. A declared consequence that isn't reversible
-/// is always read back; the structural checks from v1 still apply. Phase A
-/// step 3 replaces this with safety by consequence (§6).
-fn hold(
-    action: &Action,
-    consequence: &str,
-    view: &View,
-    goal: &str,
-    start_screen: &str,
-    world: &mut dyn World,
-) -> Option<String> {
-    if consequence != "reversible" {
-        return Some(format!("{} ({consequence})", describe(action, view)));
-    }
-    consent::needs_yes(action, view)
-        .or_else(|| consent::unasked_app(action, goal, view))
-        .or_else(|| {
-            consent::unvetted_web(
-                action,
-                goal,
-                view,
-                &format!("{start_screen}\n{}", screen_text(view)),
-            )
-        })
-        .or_else(|| world.needs_yes(action))
-}
-
 /// Where the mind is in a task.
 struct Task<'a> {
     goal: &'a str,
@@ -272,6 +247,12 @@ struct Task<'a> {
     episode: Vec<EpisodeStep>,
     answers: Vec<String>,
     programs: Vec<String>,
+    /// The person's standing permissions, and cautions learned so far.
+    permissions: Vec<Permission>,
+    cautions: Vec<Caution>,
+    /// Cautions this task learned, for memory.
+    new_cautions: Vec<Caution>,
+    undo: Vec<UndoStep>,
 }
 
 enum Burst {
@@ -375,6 +356,63 @@ impl Task<'_> {
         None
     }
 
+    /// Whether the action needs the person's yes (§6.2), and the class it
+    /// was found to have: facts from the system first, then cautions, then
+    /// the declaration, with the independent risk check where uncertain.
+    async fn decide(
+        &mut self,
+        world: &mut dyn World,
+        action: &Action,
+        declared: Class,
+        view: &View,
+        start_screen: &str,
+    ) -> (Option<String>, Class) {
+        let program = view.app.clone().unwrap_or_default();
+        let sig = safety::signature(action, view);
+        let allowed = |perms: &[Permission], c: Class| safety::permitted(perms, c, &program, &sig);
+        if let Some((c, rb)) = safety::structural(action, view, self.goal, start_screen, world) {
+            let ask = (!allowed(&self.permissions, c)).then(|| format!("{rb} ({})", c.name()));
+            return (ask, c);
+        }
+        let mut rb = describe(action, view);
+        if let Some(c) = safety::cautioned(&self.cautions, &program, &sig) {
+            return (
+                Some(format!(
+                    "{rb} (last time this also: {})",
+                    clip(&c.seen, 120)
+                )),
+                declared,
+            );
+        }
+        let mut class = declared;
+        if class == Class::Reversible
+            && let Some(why) = safety::uncertain(action, view)
+        {
+            self.calls += 1;
+            let thought = safety::risk_thought(self.goal, action, view, declared, why);
+            let (c, r, ti, to) = safety::risk_check(self.brain, &thought).await;
+            self.r.tokens_in += ti;
+            self.r.tokens_out += to;
+            if !r.is_empty() {
+                rb = r;
+            }
+            match c {
+                Some(c) => class = c,
+                None => {
+                    return (
+                        Some(format!("{rb} (I'm not sure what this will do)")),
+                        declared,
+                    );
+                }
+            }
+        }
+        if class == Class::Reversible || allowed(&self.permissions, class) {
+            (None, class)
+        } else {
+            (Some(format!("{rb} ({})", class.name())), class)
+        }
+    }
+
     /// Runs one burst. The first action uses the look the brain saw; each
     /// later one gets a fresh look and finds its control again by name.
     async fn burst(
@@ -401,12 +439,6 @@ impl Task<'_> {
                 }
                 lines.push("the person used the PC; the burst stopped: look again".into());
                 break;
-            }
-            if i > 0 {
-                match world.look().await {
-                    Ok(v) => *view = v,
-                    Err(e) => return Burst::Ended(End::Blind { error: e }),
-                }
             }
             let name = item.get("do").and_then(Value::as_str).unwrap_or("");
             let consequence = item
@@ -460,14 +492,11 @@ impl Task<'_> {
                 lines.push(format!("{what}: refused: {why}"));
                 break;
             }
-            if let Some(readback) = hold(
-                &call.action,
-                &consequence,
-                view,
-                self.goal,
-                start_screen,
-                world,
-            ) {
+            let declared = Class::parse(&consequence).unwrap_or(Class::Privileged);
+            let (readback, class) = self
+                .decide(world, &call.action, declared, view, start_screen)
+                .await;
+            if let Some(readback) = readback {
                 let yes = self.person.confirm(&readback).await;
                 self.r.consents.push((readback.clone(), yes));
                 if !yes {
@@ -479,6 +508,10 @@ impl Task<'_> {
                     return Burst::Ended(End::Stopped);
                 }
             }
+            let undo = safety::undo_for(&call.action, view);
+            let sig = safety::signature(&call.action, view);
+            let program = view.app.clone().unwrap_or_default();
+            let before = view.clone();
             let began = self.started.elapsed();
             let t0 = Instant::now();
             let p = world.perform(&call.action).await;
@@ -534,8 +567,35 @@ impl Task<'_> {
                 acted_at: Some(began),
             });
             lines.push(format!("{what} -> {}", clip(&p.summary, 300)));
+            if let Some(u) = undo.filter(|_| changes_of(&p.outcome).is_some()) {
+                self.undo.push(u);
+            }
             if matches!(p.outcome, Outcome::Stopped { .. }) {
                 return Burst::Ended(End::Stopped);
+            }
+            // The look after the action: the next action's, and the audit's.
+            match world.look().await {
+                Ok(v) => *view = v,
+                Err(e) => return Burst::Ended(End::Blind { error: e }),
+            }
+            if class == Class::Reversible
+                && let Some(c) = changes_of(&p.outcome)
+                && let Some(seen) = safety::audit(&call.action, &before, c, view)
+            {
+                let caution = Caution {
+                    id: String::new(),
+                    program: program.trim().to_lowercase(),
+                    action: sig.clone(),
+                    seen: seen.clone(),
+                    at: buddy_memory::now(),
+                };
+                self.cautions.push(caution.clone());
+                self.new_cautions.push(caution);
+                self.step(what.clone(), "beyond declared", seen.clone());
+                lines.push(format!(
+                    "{what} did more than declared ({seen}); such actions ask first from now on.                      Check what happened before going on"
+                ));
+                break;
             }
             if !ok {
                 lines.push(format!(
@@ -634,17 +694,29 @@ pub async fn run_mind(
             questions: Vec::new(),
             first_action: None,
             estimated_steps: 0,
+            undo: Vec::new(),
         },
         log: Vec::new(),
         gone: Vec::new(),
         episode: Vec::new(),
         answers: Vec::new(),
         programs: Vec::new(),
+        permissions: memory
+            .as_deref()
+            .map(|m| m.permissions().to_vec())
+            .unwrap_or_default(),
+        cautions: memory
+            .as_deref()
+            .map(|m| m.cautions().to_vec())
+            .unwrap_or_default(),
+        new_cautions: Vec::new(),
+        undo: Vec::new(),
     };
     world.set_goal(goal);
     let (end, plan, skill) = drive(&mut t, world, memory.as_deref_mut()).await;
     t.r.end = end;
     t.r.elapsed = t.started.elapsed();
+    t.r.undo = t.undo.clone();
     if let Some(m) = memory {
         record(m, &t, &plan, skill.as_deref());
     }
@@ -1016,6 +1088,16 @@ async fn drive(
 
 /// The task into memory (§4.8), and how the skill it followed did.
 fn record(m: &mut Memory, t: &Task<'_>, plan: &[Subgoal], skill: Option<&str>) {
+    for c in &t.new_cautions {
+        if let Err(e) = m.add_caution(&c.program, &c.action, &c.seen) {
+            tracing::warn!(target: "buddy::task", "caution not kept: {e}");
+        }
+    }
+    if let Ok(v) = serde_json::to_value(&t.undo)
+        && let Err(e) = m.set_last_undo(&v)
+    {
+        tracing::warn!(target: "buddy::task", "undo not kept: {e}");
+    }
     let ending = match &t.r.end {
         End::Done { .. } => Ending::Verified,
         End::Unconfirmed { .. } => Ending::Unconfirmed,

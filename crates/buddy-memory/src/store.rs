@@ -9,8 +9,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::{
-    Episode, Fact, NewEpisode, NewFact, NewSkill, Permission, Skill, SkillStatus, Source, Subject,
-    Time, Use, now,
+    Caution, Episode, Fact, NewEpisode, NewFact, NewSkill, Permission, Skill, SkillStatus, Source,
+    Subject, Time, Use, now,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -35,6 +35,7 @@ pub struct Memory {
     pub(crate) skills: Vec<Skill>,
     pub(crate) episodes: Vec<Episode>,
     pub(crate) permissions: Vec<Permission>,
+    pub(crate) cautions: Vec<Caution>,
     /// Episodes older than this many days are dropped (§5.4).
     retention_days: u64,
     counter: u64,
@@ -80,6 +81,7 @@ impl Memory {
             facts: read(&dir.join("facts.json"))?,
             skills: read(&dir.join("skills.json"))?,
             permissions: read(&dir.join("permissions.json"))?,
+            cautions: read(&dir.join("cautions.json"))?,
             episodes,
             dir,
             retention_days,
@@ -100,6 +102,7 @@ impl Memory {
                 || m.skills.iter().any(|s| s.id == id)
                 || m.episodes.iter().any(|e| e.id == id)
                 || m.permissions.iter().any(|p| p.id == id)
+                || m.cautions.iter().any(|c| c.id == id)
         };
         loop {
             let id = format!("{kind}{}-{}", now(), self.counter);
@@ -119,6 +122,9 @@ impl Memory {
     fn save_permissions(&self) -> Result<(), MemoryError> {
         write(&self.dir.join("permissions.json"), &self.permissions)
     }
+    fn save_cautions(&self) -> Result<(), MemoryError> {
+        write(&self.dir.join("cautions.json"), &self.cautions)
+    }
     fn episode_path(&self, id: &str) -> PathBuf {
         self.dir.join("episodes").join(format!("{id}.json"))
     }
@@ -134,6 +140,45 @@ impl Memory {
     }
     pub fn permissions(&self) -> &[Permission] {
         &self.permissions
+    }
+    pub fn cautions(&self) -> &[Caution] {
+        &self.cautions
+    }
+
+    /// Records an action whose effects went beyond what was declared. The
+    /// same action in the same program is kept once.
+    pub fn add_caution(
+        &mut self,
+        program: &str,
+        action: &str,
+        seen: &str,
+    ) -> Result<(), MemoryError> {
+        let (p, a) = (program.trim().to_lowercase(), action.trim().to_lowercase());
+        if self
+            .cautions
+            .iter()
+            .any(|c| c.program == p && c.action == a)
+        {
+            return Ok(());
+        }
+        let id = self.id("c");
+        self.cautions.push(Caution {
+            id,
+            program: p,
+            action: a,
+            seen: seen.trim().to_owned(),
+            at: now(),
+        });
+        self.save_cautions()
+    }
+
+    /// What undoes the last task (written by the mind, read by "undo that").
+    pub fn set_last_undo(&self, steps: &serde_json::Value) -> Result<(), MemoryError> {
+        write(&self.dir.join("last_undo.json"), steps)
+    }
+
+    pub fn last_undo(&self) -> Result<serde_json::Value, MemoryError> {
+        read(&self.dir.join("last_undo.json"))
     }
 
     /// Adds a fact. Facts about the person come only from the person (said
@@ -353,6 +398,7 @@ impl Memory {
         covers: &str,
         class: &str,
         programs: Vec<String>,
+        action: Option<String>,
     ) -> Result<String, MemoryError> {
         if class == "forbidden" {
             return Err(MemoryError::Refused(
@@ -364,7 +410,8 @@ impl Memory {
             id: id.clone(),
             covers: covers.trim().to_owned(),
             class: class.to_owned(),
-            programs,
+            programs: programs.iter().map(|p| p.trim().to_lowercase()).collect(),
+            action: action.map(|a| a.trim().to_lowercase()),
             given: now(),
         });
         self.save_permissions()?;
@@ -385,6 +432,10 @@ impl Memory {
             self.permissions.remove(i);
             return self.save_permissions();
         }
+        if let Some(i) = self.cautions.iter().position(|c| c.id == id) {
+            self.cautions.remove(i);
+            return self.save_cautions();
+        }
         if let Some(i) = self.episodes.iter().position(|e| e.id == id) {
             self.episodes.remove(i);
             let p = self.episode_path(id);
@@ -402,6 +453,9 @@ impl Memory {
         self.facts.clear();
         self.skills.clear();
         self.permissions.clear();
+        self.cautions.clear();
+        self.save_cautions()?;
+        let _ = fs::remove_file(self.dir.join("last_undo.json"));
         self.save_facts()?;
         self.save_skills()?;
         self.save_permissions()

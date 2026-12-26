@@ -161,6 +161,8 @@ pub struct TaskReport {
     pub first_action: Option<Duration>,
     /// Steps whose tokens are estimates (no usage report came).
     pub estimated_steps: u32,
+    /// What undoes the task's changes (§6.3), oldest first.
+    pub undo: Vec<crate::safety::UndoStep>,
 }
 
 impl TaskReport {
@@ -212,6 +214,7 @@ pub async fn run(
         questions: Vec::new(),
         first_action: None,
         estimated_steps: 0,
+        undo: Vec::new(),
     };
     let mut log: Vec<String> = Vec::new();
     let mut note: Option<String> = None;

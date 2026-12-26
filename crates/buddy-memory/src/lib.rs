@@ -221,6 +221,20 @@ pub struct NewEpisode {
     pub skills: Vec<String>,
 }
 
+/// An action whose effects went beyond what was declared (§6.2, the
+/// after-effect audit): such actions ask first from then on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Caution {
+    pub id: String,
+    /// The program it happened in.
+    pub program: String,
+    /// The action, by identity (verb, role, name).
+    pub action: String,
+    /// What it did that wasn't declared.
+    pub seen: String,
+    pub at: Time,
+}
+
 /// A standing permission the person gave explicitly (§6.4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Permission {
@@ -230,5 +244,9 @@ pub struct Permission {
     /// The consequence class it covers ("destructive", "outbound", ...).
     pub class: String,
     pub programs: Vec<String>,
+    /// One action by identity, when the permission was given for it;
+    /// None covers the class in those programs.
+    #[serde(default)]
+    pub action: Option<String>,
     pub given: Time,
 }

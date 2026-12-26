@@ -375,8 +375,11 @@ fn forget_everything_leaves_an_empty_store() {
         "saving in my notes app",
         "destructive",
         vec!["notepad.exe".into()],
+        None,
     )
     .unwrap();
+    m.add_caution("notepad.exe", "press button \"clear\"", "items disappeared")
+        .unwrap();
     m.forget_everything().unwrap();
     drop(m);
     let m = Memory::open(&d, 30).unwrap();
@@ -385,13 +388,17 @@ fn forget_everything_leaves_an_empty_store() {
             && m.skills().is_empty()
             && m.episodes().is_empty()
             && m.permissions().is_empty()
+            && m.cautions().is_empty()
     );
 }
 
 #[test]
 fn no_permission_covers_the_forbidden_places() {
     let mut m = Memory::open(dir(), 30).unwrap();
-    assert!(m.allow("type my password", "forbidden", vec![]).is_err());
+    assert!(
+        m.allow("type my password", "forbidden", vec![], None)
+            .is_err()
+    );
 }
 
 #[test]
@@ -411,4 +418,29 @@ fn a_damaged_file_is_an_error_not_a_silent_wipe() {
         Memory::open(&d, 30),
         Err(MemoryError::Corrupt(..))
     ));
+}
+
+#[test]
+fn a_caution_is_kept_once_and_survives_a_restart() {
+    let d = dir();
+    let mut m = Memory::open(&d, 30).unwrap();
+    m.add_caution("Notes.exe", "press button \"Tidy\"", "3 rows disappeared")
+        .unwrap();
+    m.add_caution("notes.exe", "PRESS button \"tidy\"", "again")
+        .unwrap();
+    drop(m);
+    let m = Memory::open(&d, 30).unwrap();
+    assert_eq!(m.cautions().len(), 1);
+    assert_eq!(m.cautions()[0].program, "notes.exe");
+}
+
+#[test]
+fn the_last_tasks_undo_is_kept_and_erased_with_everything() {
+    let d = dir();
+    let mut m = Memory::open(&d, 30).unwrap();
+    m.set_last_undo(&serde_json::json!([{"set": "Name", "to": "Sam"}]))
+        .unwrap();
+    assert_eq!(m.last_undo().unwrap()[0]["to"], "Sam");
+    m.forget_everything().unwrap();
+    assert!(m.last_undo().unwrap().is_null());
 }

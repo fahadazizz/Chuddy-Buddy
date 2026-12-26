@@ -708,3 +708,254 @@ async fn a_followed_skill_learns_from_the_task_and_a_proven_one_allows_longer_bu
     .await;
     assert_eq!(w.done().len(), 6);
 }
+
+// ---- Safety by consequence (PLAN.md §6) ----
+
+fn burst_of(item: Value) -> Turn {
+    ("burst", json!({ "actions": [item] }))
+}
+
+fn run_one(
+    item: Value,
+    extra: Vec<Turn>,
+    view: View,
+    person: &FakePerson,
+    memory: Option<&mut Memory>,
+) -> (FakeWorld, ScriptBrain, buddy_task::TaskReport) {
+    let mut turns = vec![plan(&[("do it", "it is done")]), burst_of(item)];
+    turns.extend(extra);
+    turns.push(("cannot", json!({"reason": "test ends"})));
+    let brain = ScriptBrain::new(turns);
+    let mut w = FakeWorld::new(view, |_, _| verified());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let r = rt.block_on(run_mind(
+        "do it",
+        &brain,
+        &mut w,
+        person,
+        memory,
+        MindLimits::default(),
+        &never(),
+    ));
+    (w, brain, r)
+}
+
+fn keys(k: &str, consequence: &str) -> Value {
+    json!({"do": "keys", "keys": k, "expect": "appears done", "consequence": consequence})
+}
+
+#[test]
+fn what_is_submitted_in_a_terminal_waits_for_a_yes_whatever_was_declared() {
+    let mut v = app();
+    v.window_class = Some("ConsoleWindowClass".into());
+    let person = FakePerson::default();
+    let (w, _, _) = run_one(keys("d i r enter", "reversible"), vec![], v, &person, None);
+    assert!(w.done().is_empty());
+    assert!(person.confirms.lock().unwrap()[0].contains("in the terminal"));
+}
+
+#[test]
+fn opening_a_file_windows_runs_waits_for_a_yes_and_a_document_does_not() {
+    let open = |what: &str| json!({"do": "open", "what": what, "expect": "window x", "consequence": "reversible"});
+    let person = FakePerson::default();
+    let (w, _, _) = run_one(
+        open("C:\\Downloads\\setup.exe"),
+        vec![],
+        app(),
+        &person,
+        None,
+    );
+    assert!(w.done().is_empty());
+    assert!(person.confirms.lock().unwrap()[0].contains("runs a program"));
+    let person = FakePerson::default();
+    let (w, _, _) = run_one(open("C:\\Docs\\notes.txt"), vec![], app(), &person, None);
+    assert_eq!(w.done().len(), 1);
+    assert!(person.confirms.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_web_address_nobody_gave_waits_for_a_yes() {
+    let open = json!({"do": "open", "what": "https://elsewhere.example/x", "expect": "window x", "consequence": "reversible"});
+    let person = FakePerson::default();
+    let (w, _, _) = run_one(open, vec![], app(), &person, None);
+    assert!(w.done().is_empty());
+    assert!(person.confirms.lock().unwrap()[0].contains("didn't give me"));
+}
+
+fn dialog_app() -> View {
+    let mut v = app();
+    v.controls.push(Control {
+        dialog: Some("Tidy up | Remove 3 entries?".into()),
+        ..control(8, "button", "Go on")
+    });
+    v
+}
+
+fn go_on() -> Value {
+    json!({"do": "act", "control": 8, "name": "Go on", "verb": "press", "expect": "disappears Tidy up", "consequence": "reversible"})
+}
+
+#[test]
+fn answering_a_dialog_gets_an_independent_risk_check() {
+    // The check finds it destructive: read back, not done without a yes.
+    let person = FakePerson::default();
+    let risk = (
+        "risk",
+        json!({"class": "destructive", "readback": "Remove 3 entries"}),
+    );
+    let (w, brain, _) = run_one(go_on(), vec![risk], dialog_app(), &person, None);
+    assert!(w.done().is_empty());
+    assert!(person.confirms.lock().unwrap()[0].contains("Remove 3 entries"));
+    let checked = &brain.seen.lock().unwrap()[2];
+    assert!(
+        checked.system.contains("apart from the assistant"),
+        "the risk check's own instructions"
+    );
+    assert!(
+        checked.text.contains("Remove 3 entries?"),
+        "it sees the dialog"
+    );
+
+    // The check finds it reversible: done without asking.
+    let person = FakePerson::default();
+    let risk = (
+        "risk",
+        json!({"class": "reversible", "readback": "Close the panel"}),
+    );
+    let (w, _, _) = run_one(go_on(), vec![risk], dialog_app(), &person, None);
+    assert_eq!(w.done().len(), 1);
+    assert!(person.confirms.lock().unwrap().is_empty());
+
+    // Unsure, or no answer: asked.
+    let person = FakePerson::default();
+    let risk = ("risk", json!({"class": "unsure", "readback": "Go on"}));
+    let (w, _, _) = run_one(go_on(), vec![risk], dialog_app(), &person, None);
+    assert!(w.done().is_empty());
+    assert!(person.confirms.lock().unwrap()[0].contains("not sure"));
+}
+
+#[test]
+fn submitting_a_field_gets_the_risk_check_and_a_plain_press_does_not() {
+    let typed = json!({"do": "type_text", "control": 4, "name": "Name", "text": "Sam\n", "expect": "changed Name", "consequence": "reversible"});
+    let person = FakePerson::default();
+    let risk = (
+        "risk",
+        json!({"class": "outbound", "readback": "Submit the form"}),
+    );
+    let (w, _, _) = run_one(typed, vec![risk], app(), &person, None);
+    assert!(w.done().is_empty());
+    assert!(person.confirms.lock().unwrap()[0].contains("Submit the form"));
+
+    let person = FakePerson::default();
+    let (w, brain, _) = run_one(press(2, "One"), vec![], app(), &person, None);
+    assert_eq!(w.done().len(), 1);
+    assert!(
+        brain
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|t| !t.system.contains("apart from the assistant"))
+    );
+}
+
+#[test]
+fn a_standing_permission_lifts_the_ask_for_exactly_what_it_covers() {
+    let mut m = temp_memory();
+    m.allow(
+        "saving my notes",
+        "destructive",
+        vec!["test.exe".into()],
+        Some("press button \"one\"".into()),
+    )
+    .unwrap();
+    let destroy = |c: u32, n: &str| json!({"do": "act", "control": c, "name": n, "verb": "press", "expect": "changed Display", "consequence": "destructive"});
+    let person = FakePerson::default();
+    let (w, _, _) = run_one(destroy(2, "One"), vec![], app(), &person, Some(&mut m));
+    assert_eq!(w.done().len(), 1, "covered");
+    assert!(person.confirms.lock().unwrap().is_empty());
+    let person = FakePerson::default();
+    let (w, _, _) = run_one(destroy(3, "Two"), vec![], app(), &person, Some(&mut m));
+    assert!(w.done().is_empty(), "another action isn't covered");
+    let outbound = json!({"do": "act", "control": 2, "name": "One", "verb": "press", "expect": "changed Display", "consequence": "outbound"});
+    let person = FakePerson::default();
+    let (w, _, _) = run_one(outbound, vec![], app(), &person, Some(&mut m));
+    assert!(w.done().is_empty(), "another class isn't covered");
+}
+
+#[test]
+fn an_action_that_does_more_than_declared_asks_from_then_on() {
+    let mut m = temp_memory();
+    let mut v = app();
+    v.controls.push(control(10, "list_item", "old entry"));
+    v.controls.push(control(11, "button", "Tidy"));
+    let tidy = json!({"do": "act", "control": 11, "name": "Tidy", "verb": "press", "expect": "changed Display", "consequence": "reversible"});
+    let brain = ScriptBrain::new(vec![
+        plan(&[("tidy", "tidy")]),
+        burst_of(tidy.clone()),
+        ("cannot", json!({"reason": "test ends"})),
+    ]);
+    let mut w = FakeWorld::new(v.clone(), |_, view| {
+        view.controls.retain(|c| c.name != "old entry");
+        Outcome::Verified {
+            how: "seen".into(),
+            changes: Changes {
+                disappeared: vec!["list_item \"old entry\"".into()],
+                ..Default::default()
+            },
+        }
+    });
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(run_mind(
+        "tidy",
+        &brain,
+        &mut w,
+        &FakePerson::default(),
+        Some(&mut m),
+        MindLimits::default(),
+        &never(),
+    ));
+    assert!(brain.texts()[2].contains("did more than declared"));
+    assert_eq!(m.cautions().len(), 1);
+
+    // The next task: the same action asks first.
+    let person = FakePerson::default();
+    let (w, _, _) = run_one(tidy, vec![], v, &person, Some(&mut m));
+    assert!(w.done().is_empty());
+    assert!(person.confirms.lock().unwrap()[0].contains("last time this also"));
+}
+
+#[test]
+fn a_tasks_text_changes_can_be_undone() {
+    let mut m = temp_memory();
+    let mut v = app();
+    v.controls[3].value = Some("Ann".into());
+    let set = json!({"do": "act", "control": 4, "name": "Name", "verb": "set_text", "text": "Sam", "expect": "value Name = Sam", "consequence": "reversible"});
+    let (_, _, r) = run_one(set, vec![], v.clone(), &FakePerson::default(), Some(&mut m));
+    assert_eq!(r.undo.len(), 1);
+    let kept: Vec<buddy_task::safety::UndoStep> =
+        serde_json::from_value(m.last_undo().unwrap()).unwrap();
+    assert_eq!(kept, r.undo);
+
+    let mut w = FakeWorld::new(v, |_, _| verified());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let lines = rt.block_on(buddy_task::safety::undo(&mut w, &kept));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    match &w.done()[0] {
+        Action::Act {
+            control: 4,
+            text: Some(t),
+            ..
+        } => assert_eq!(t, "Ann"),
+        other => panic!("{other:?}"),
+    }
+}

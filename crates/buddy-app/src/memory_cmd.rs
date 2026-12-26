@@ -164,7 +164,7 @@ pub fn run(action: MemoryAction) -> ExitCode {
                 eprintln!("buddy: --class must be one of {}", CLASSES.join(", "));
                 return ExitCode::from(1);
             }
-            m.allow(&covers, &class, program)
+            m.allow(&covers, &class, program, None)
                 .map(|id| println!("Allowed ({id})."))
         }
     };
