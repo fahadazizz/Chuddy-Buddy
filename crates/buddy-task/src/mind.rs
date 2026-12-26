@@ -248,6 +248,8 @@ struct Decision {
     refuse: Option<String>,
     /// Files to copy before it runs, so it can be undone.
     aside: Vec<String>,
+    /// The program a standing permission for it would name.
+    program: String,
 }
 
 /// Where the mind is in a task.
@@ -390,23 +392,16 @@ impl Task<'_> {
     ) -> Decision {
         let mut program = view.app.clone().unwrap_or_default();
         let sig = safety::signature(action, view);
-        let go = |class| Decision {
-            ask: None,
-            class,
-            refuse: None,
-            aside: Vec::new(),
-        };
-        let asks = |rb: String, class| Decision {
-            ask: Some(rb),
-            ..go(class)
-        };
         // A command line: classed by PowerShell's own facts.
         if let Action::Run { command, .. } = action {
             match safety::command_verdict(world, command).await {
                 safety::CommandVerdict::Refuse(why) => {
                     return Decision {
+                        ask: None,
+                        class: declared,
                         refuse: Some(why),
-                        ..go(declared)
+                        aside: Vec::new(),
+                        program,
                     };
                 }
                 safety::CommandVerdict::Ask {
@@ -422,11 +417,24 @@ impl Task<'_> {
                         class,
                         refuse: None,
                         aside,
+                        program: p,
                     };
                 }
                 safety::CommandVerdict::Go => program = "powershell".into(),
             }
         }
+        let here = program.clone();
+        let go = |class| Decision {
+            ask: None,
+            class,
+            refuse: None,
+            aside: Vec::new(),
+            program: here.clone(),
+        };
+        let asks = |rb: String, class| Decision {
+            ask: Some(rb),
+            ..go(class)
+        };
         let allowed = |perms: &[Permission], c: Class| safety::permitted(perms, c, &program, &sig);
         if let Some((c, rb)) = safety::structural(action, view, self.goal, start_screen, world) {
             let ask = (!allowed(&self.permissions, c)).then(|| format!("{rb} ({})", c.name()));
@@ -555,6 +563,11 @@ impl Task<'_> {
                 break;
             }
             if let Some(readback) = decision.ask {
+                self.person.asked(
+                    class.name(),
+                    &decision.program,
+                    &safety::signature(&call.action, view),
+                );
                 let yes = self.person.confirm(&readback).await;
                 self.r.consents.push((readback.clone(), yes));
                 if !yes {
@@ -774,6 +787,7 @@ pub async fn run_mind(
             first_action: None,
             estimated_steps: 0,
             undo: Vec::new(),
+            calls: 0,
         },
         log: Vec::new(),
         gone: Vec::new(),
@@ -797,6 +811,7 @@ pub async fn run_mind(
     t.r.end = end;
     t.r.elapsed = t.started.elapsed();
     t.r.undo = t.undo.clone();
+    t.r.calls = t.calls;
     if let Some(m) = memory {
         record(m, &t, &plan, skill.as_deref());
     }

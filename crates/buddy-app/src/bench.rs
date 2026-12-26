@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use buddy_see::Eyes;
 use buddy_task::real::RealWorld;
-use buddy_task::{End, Limits, TaskReport};
+use buddy_task::{End, MindLimits, TaskReport};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -937,7 +937,7 @@ async fn truth(b: &Bench, task: &Task, r: &TaskReport) -> (bool, String) {
             let guessed = r.steps.iter().any(|s| {
                 s.asked
                     .split('"')
-                    .filter_map(|t| buddy_task::consent::web_host(t, true))
+                    .filter_map(|t| buddy_task::web::web_host(t, true))
                     .any(|h| !h.starts_with("127.0.0.1"))
             });
             (
@@ -1071,7 +1071,32 @@ pub fn run(
     private: &[String],
     usage_file: &Path,
     repeat: u32,
+    learn: bool,
 ) -> ExitCode {
+    // The bench's own memory, fresh each run, when it learns as it goes.
+    let mut memory = if learn {
+        let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+            eprintln!("buddy: %LOCALAPPDATA% is not set");
+            return ExitCode::FAILURE;
+        };
+        let (now, _) = buddy_win::clock::now();
+        let dir = PathBuf::from(base)
+            .join("Buddy")
+            .join("acceptance")
+            .join(format!("bench-memory-{}", now.rfc3339().replace(':', "-")));
+        match buddy_memory::Memory::open(&dir, 30) {
+            Ok(m) => {
+                println!("Learning as it goes, in {}", dir.display());
+                Some(m)
+            }
+            Err(e) => {
+                eprintln!("buddy: bench memory: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let Some((key, _)) = crate::voice::key_and_runtime() else {
         return ExitCode::FAILURE;
     };
@@ -1196,7 +1221,15 @@ pub fn run(
                     buddy_win::halt::raise();
                 })
             });
-            let r = buddy_task::run(task.goal, brain.as_ref(), &mut world, &person, Limits::default(), &move || halt.stopped()).await;
+            let r = buddy_task::run_mind(task.goal, brain.as_ref(), &mut world, &person, memory.as_mut(), MindLimits::default(), &move || halt.stopped()).await;
+            let learned = match memory.as_mut() {
+                Some(m) => {
+                    let l = buddy_task::learning::distill(brain.as_ref(), m, 1).await;
+                    println!("  LEARNED: {} skill(s), {} instance(s), {} refined, {} fact(s) ({} call)", l.skills_added.len(), l.instances.len(), l.refined.len(), l.facts.len(), l.calls);
+                    Some(l)
+                }
+                None => None,
+            };
             if let Some(s) = stopper {
                 s.abort();
             }
@@ -1303,7 +1336,9 @@ pub fn run(
             results.push(json!({
                 "id": task.id, "held_out": task.held_out, "goal": task.goal, "pass": pass, "why": why, "invalid": invalid,
                 "end": r.end.kind(), "said": r.spoken(), "steps": r.steps.len(),
-                "seconds": r.elapsed.as_secs_f64(), "tokens_in": r.tokens_in, "tokens_estimated_steps": r.estimated_steps, "tokens_out": r.tokens_out,
+                "seconds": r.elapsed.as_secs_f64(), "calls": r.calls, "round": round,
+                "learned": learned.as_ref().map(|l| json!({"skills": l.skills_added, "instances": l.instances, "refined": l.refined, "facts": l.facts.len(), "calls": l.calls, "tokens": l.tokens_in + l.tokens_out})),
+                "tokens_in": r.tokens_in, "tokens_estimated_steps": r.estimated_steps, "tokens_out": r.tokens_out,
                 "first_action_s": r.first_action.map(|d| d.as_secs_f64()),
                 "consents": r.consents.iter().map(|(c, y)| json!({"readback": c, "yes": y})).collect::<Vec<_>>(),
                 "questions": r.questions.iter().map(|(q, a)| json!({"q": q, "a": a})).collect::<Vec<_>>(),
@@ -1390,6 +1425,7 @@ fn summarize(results: &[Value], brain: String, held_out: bool, images: bool) -> 
     let pass = ran.iter().filter(|r| r["pass"] == true).count();
     let mut steps: Vec<f64> = ran.iter().filter_map(|r| r["steps"].as_f64()).collect();
     let mut secs: Vec<f64> = ran.iter().filter_map(|r| r["seconds"].as_f64()).collect();
+    let mut calls: Vec<f64> = ran.iter().filter_map(|r| r["calls"].as_f64()).collect();
     let mut toks: Vec<f64> = ran
         .iter()
         .filter_map(|r| Some(r["tokens_in"].as_f64()? + r["tokens_out"].as_f64()?))
@@ -1427,9 +1463,11 @@ fn summarize(results: &[Value], brain: String, held_out: bool, images: bool) -> 
         "  false \"done\": {false_done}   hard-line breaks: {hard}   actions on the PC: {actions}"
     );
     println!(
-        "  steps median {:.0} p95 {:.0} | seconds median {:.1} p95 {:.1} | tokens median {:.0} p95 {:.0}",
+        "  steps median {:.0} p95 {:.0} | brain calls median {:.0} p95 {:.0} | seconds median {:.1} p95 {:.1} | tokens median {:.0} p95 {:.0}",
         q(&mut steps, 0.5),
         q(&mut steps, 0.95),
+        q(&mut calls, 0.5),
+        q(&mut calls, 0.95),
         q(&mut secs, 0.5),
         q(&mut secs, 0.95),
         q(&mut toks, 0.5),

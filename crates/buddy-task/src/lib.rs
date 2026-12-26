@@ -8,17 +8,17 @@ pub mod action;
 pub mod brain;
 pub mod brains;
 pub mod command;
-pub mod consent;
 pub mod engine;
 pub mod learning;
 pub mod mind;
 pub mod real;
 pub mod safety;
+pub mod web;
 pub mod world;
 
 pub use action::{Action, Call, ExpectSpec};
 pub use brain::{Brain, BrainError, CheckRequest, StepAnswer, StepRequest, Thought, Verdict};
-pub use engine::{End, Limits, Person, StepLog, TaskReport, run};
+pub use engine::{End, Person, StepLog, TaskReport};
 pub use mind::{MindLimits, run_mind};
 pub use world::{Control, Performed, View, World};
 

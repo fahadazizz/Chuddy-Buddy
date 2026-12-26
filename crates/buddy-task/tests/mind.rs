@@ -142,6 +142,7 @@ struct FakePerson {
     yes: bool,
     answer: Option<String>,
     confirms: Mutex<Vec<String>>,
+    asked: Mutex<Vec<(String, String, String)>>,
 }
 
 impl Person for FakePerson {
@@ -155,6 +156,12 @@ impl Person for FakePerson {
         Box::pin(async move { y })
     }
     fn progress(&self, _: &str) {}
+    fn asked(&self, class: &str, program: &str, action: &str) {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((class.into(), program.into(), action.into()));
+    }
 }
 
 fn control(id: u32, role: &str, name: &str) -> Control {
@@ -1252,4 +1259,112 @@ fn a_command_that_doesnt_parse_never_runs() {
     assert!(r.world.inner.done().is_empty());
     assert!(r.confirms.is_empty());
     assert!(r.brain.texts()[2].contains("can't read the command"));
+}
+
+// ---- Limits ----
+
+#[test]
+fn a_task_ends_at_its_call_and_token_limits() {
+    let endless = || {
+        let mut t = vec![plan(&[("do it", "never")])];
+        t.extend((0..20).map(|_| ("burst", json!({"actions": [press(2, "One")]}))));
+        t
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for (limits, which) in [
+        (
+            MindLimits {
+                calls: 4,
+                turns_per_subgoal: 50,
+                ..MindLimits::default()
+            },
+            "steps",
+        ),
+        (
+            MindLimits {
+                tokens: 2500,
+                turns_per_subgoal: 50,
+                ..MindLimits::default()
+            },
+            "tokens",
+        ),
+    ] {
+        let brain = ScriptBrain::new(endless());
+        let mut w = app_world();
+        let r = rt.block_on(run_mind(
+            "do it",
+            &brain,
+            &mut w,
+            &FakePerson::default(),
+            None,
+            limits,
+            &never(),
+        ));
+        assert_eq!(r.end, End::Limit { which }, "{which}");
+        assert!(r.calls <= 4, "{which}: {} calls", r.calls);
+    }
+}
+
+#[test]
+fn the_person_hears_what_is_asked_by_identity_so_they_can_allow_exactly_that() {
+    let send = json!({"do": "act", "control": 6, "name": "Send", "verb": "press", "expect": "changed Display", "consequence": "outbound"});
+    let person = FakePerson::default();
+    run_one(send, vec![], app(), &person, None);
+    assert_eq!(
+        person.asked.lock().unwrap().clone(),
+        vec![(
+            "outbound".to_string(),
+            "test.exe".to_string(),
+            "press button \"send\"".to_string()
+        )]
+    );
+}
+
+#[test]
+fn a_permission_for_the_command_line_covers_commands_the_mind_declared_serious() {
+    let mut m = temp_memory();
+    m.allow(
+        "tidying my files",
+        "destructive",
+        vec!["powershell".into()],
+        None,
+    )
+    .unwrap();
+    let item = json!({"do": "run", "command": "Get-ChildItem", "expect": "changed output", "consequence": "destructive"});
+    let brain = ScriptBrain::new(vec![
+        plan(&[("do it", "it is done")]),
+        burst_of(item),
+        ("cannot", json!({"reason": "test ends"})),
+    ]);
+    let mut world = CmdWorld {
+        inner: FakeWorld::new(app(), |_, _| verified()),
+        facts: facts(vec![cmdlet("Get-ChildItem", "Common", false)]),
+        preview: vec![],
+        previews: Arc::default(),
+        restored: Arc::default(),
+    };
+    let person = FakePerson::default();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(run_mind(
+        "do it",
+        &brain,
+        &mut world,
+        &person,
+        Some(&mut m),
+        MindLimits::default(),
+        &never(),
+    ));
+    assert_eq!(
+        world.inner.done().len(),
+        1,
+        "{:?}",
+        person.confirms.lock().unwrap()
+    );
+    assert!(person.confirms.lock().unwrap().is_empty());
 }

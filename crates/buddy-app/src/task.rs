@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use buddy_task::brains::{InteractionsBrain, LiveBrain};
 use buddy_task::real::RealWorld;
-use buddy_task::{BoxFut, Brain, Limits, Person, TaskReport};
+use buddy_task::{BoxFut, Brain, MindLimits, Person, TaskReport};
 
 /// The brain named by `spec`: `live:<model>` or an Interactions model ID.
 pub fn brain(spec: &str, key: &str, usage_file: &Path) -> Box<dyn Brain> {
@@ -88,9 +88,10 @@ pub fn print_report(r: &TaskReport) {
         );
     }
     println!(
-        "  END: {} | {} steps | {:.1} s | tokens in {} out {}{}",
+        "  END: {} | {} steps | {} brain calls | {:.1} s | tokens in {} out {}{}",
         r.end.kind(),
         r.steps.len(),
+        r.calls,
         r.elapsed.as_secs_f64(),
         r.tokens_in,
         r.tokens_out,
@@ -120,7 +121,19 @@ pub fn run(
     answers: Vec<String>,
     private: &[String],
     usage_file: &Path,
+    no_memory: bool,
 ) -> ExitCode {
+    let mut memory = if no_memory {
+        None
+    } else {
+        match crate::memory_cmd::open_default() {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("buddy: memory: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
     let Some((key, rt)) = crate::voice::key_and_runtime() else {
         return ExitCode::FAILURE;
     };
@@ -138,14 +151,23 @@ pub fn run(
     let halt = buddy_win::halt::Mark::now();
     let eyes = buddy_see::Eyes::with_privacy(private);
     let mut world = RealWorld::new(eyes, halt, images);
-    let r = rt.block_on(buddy_task::run(
+    let _one_writer = crate::memory_cmd::IN_USE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let r = rt.block_on(buddy_task::run_mind(
         goal,
         brain.as_ref(),
         &mut world,
         &person,
-        Limits::default(),
+        memory.as_mut(),
+        MindLimits::default(),
         &move || halt.stopped(),
     ));
     print_report(&r);
+    // Learning, after the report (§5.2: off the task's critical path).
+    if let Some(m) = memory.as_mut() {
+        let l = rt.block_on(buddy_task::learning::distill(brain.as_ref(), m, 1));
+        crate::memory_cmd::print_learned(&l);
+    }
     ExitCode::SUCCESS
 }

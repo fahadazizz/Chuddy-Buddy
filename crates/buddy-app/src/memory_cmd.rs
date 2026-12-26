@@ -70,6 +70,31 @@ fn line(s: &str, n: usize) -> String {
     }
 }
 
+/// One writer at a time: a task (from its start until it has learned) or
+/// a voice tool holds this while it uses the memory store.
+pub static IN_USE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The person's memory store, at its usual place.
+pub fn open_default() -> Result<Memory, String> {
+    let dir = Memory::default_dir().ok_or("%LOCALAPPDATA% is not set")?;
+    Memory::open(&dir, RETENTION_DAYS).map_err(|e| e.to_string())
+}
+
+/// What a learning run did, for the console.
+pub fn print_learned(l: &buddy_task::learning::Learned) {
+    println!(
+        "Learned from {} task(s) in {} brain call(s), {} tokens in, {} out.",
+        l.episodes, l.calls, l.tokens_in, l.tokens_out
+    );
+    println!("  new draft skills: {:?}", l.skills_added);
+    println!("  skills with another verified instance: {:?}", l.instances);
+    println!("  refined skills: {:?}", l.refined);
+    println!("  facts: {:?}", l.facts);
+    for d in &l.dropped {
+        println!("  not kept: {}", line(d, 140));
+    }
+}
+
 /// The brain and a runtime, from the stored key.
 fn brain_and_runtime(spec: &str) -> Option<(Box<dyn buddy_task::Brain>, tokio::runtime::Runtime)> {
     let usage = crate::known_folder("LOCALAPPDATA", &["Buddy", "usage.json"])
@@ -198,17 +223,7 @@ pub fn run(action: MemoryAction) -> ExitCode {
                 return ExitCode::from(1);
             };
             let l = rt.block_on(buddy_task::learning::distill(brain.as_ref(), &mut m, max));
-            println!(
-                "Learned from {} task(s) in {} brain call(s), {} tokens in, {} out.",
-                l.episodes, l.calls, l.tokens_in, l.tokens_out
-            );
-            println!("  new draft skills: {:?}", l.skills_added);
-            println!("  skills with another verified instance: {:?}", l.instances);
-            println!("  refined skills: {:?}", l.refined);
-            println!("  facts: {:?}", l.facts);
-            for d in &l.dropped {
-                println!("  not kept: {}", line(d, 140));
-            }
+            print_learned(&l);
             Ok(())
         }
         MemoryAction::Tell { words, brain } => {

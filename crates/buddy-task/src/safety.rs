@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 
 use crate::action::{Action, Gesture, Spot, Verb};
 use crate::brain::{Brain, StepAnswer, Thought};
-use crate::consent::web_host;
 use crate::engine::{clip, describe};
+use crate::web::web_host;
 use crate::world::{View, World};
 
 /// What an action can do that matters (§6.1).

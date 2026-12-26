@@ -167,6 +167,9 @@ enum TaskAction {
         /// Answers to Buddy's questions, in order.
         #[arg(long = "answer")]
         answers: Vec<String>,
+        /// Run without Buddy's memory: nothing recalled, nothing recorded.
+        #[arg(long)]
+        no_memory: bool,
     },
     /// The M4 benchmark: tasks on test apps and pages, each checked against
     /// truth read apart from Buddy. Opens and closes windows on this PC.
@@ -184,6 +187,11 @@ enum TaskAction {
         /// Run the set this many times; the worst run is reported.
         #[arg(long, default_value_t = 1)]
         repeat: u32,
+        /// Learn as it goes, in a fresh memory of the bench's own (under
+        /// acceptance): each task is recorded and distilled, so repeats
+        /// show the learning curve. Without it, no memory is used.
+        #[arg(long)]
+        learn: bool,
     },
 }
 
@@ -386,6 +394,7 @@ fn main() -> ExitCode {
                     images,
                     yes,
                     answers,
+                    no_memory,
                 },
         } => {
             let private = match Config::load(&config_path) {
@@ -394,7 +403,9 @@ fn main() -> ExitCode {
                 Err(e) => return fail(exit::BAD_CONFIG, &e),
             };
             match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
-                Ok(usage) => task::run(&goal, &brain, images, yes, answers, &private, &usage),
+                Ok(usage) => task::run(
+                    &goal, &brain, images, yes, answers, &private, &usage, no_memory,
+                ),
                 Err(e) => fail(exit::OTHER, &e),
             }
         }
@@ -406,6 +417,7 @@ fn main() -> ExitCode {
                     only,
                     images,
                     repeat,
+                    learn,
                 },
         } => {
             let private = match Config::load(&config_path) {
@@ -414,7 +426,9 @@ fn main() -> ExitCode {
                 Err(e) => return fail(exit::BAD_CONFIG, &e),
             };
             match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
-                Ok(usage) => bench::run(&brain, held_out, only, images, &private, &usage, repeat),
+                Ok(usage) => bench::run(
+                    &brain, held_out, only, images, &private, &usage, repeat, learn,
+                ),
                 Err(e) => fail(exit::OTHER, &e),
             }
         }
