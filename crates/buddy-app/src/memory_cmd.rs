@@ -42,6 +42,23 @@ pub enum MemoryAction {
         #[arg(long)]
         program: Vec<String>,
     },
+    /// Learn now from finished tasks not learned from yet (one brain call
+    /// each): draft skills, refined skills, facts about programs.
+    Learn {
+        /// The brain: `live:<model>` or an Interactions model ID.
+        #[arg(long, default_value = "live:gemini-4-live")]
+        brain: String,
+        /// At most this many tasks.
+        #[arg(long, default_value_t = 3)]
+        max: usize,
+    },
+    /// Correct Buddy in your own words, about its last task or what it
+    /// remembers ("don't do it that way", "my report is D:\x.docx").
+    Tell {
+        words: String,
+        #[arg(long, default_value = "live:gemini-4-live")]
+        brain: String,
+    },
 }
 
 fn line(s: &str, n: usize) -> String {
@@ -51,6 +68,15 @@ fn line(s: &str, n: usize) -> String {
     } else {
         one
     }
+}
+
+/// The brain and a runtime, from the stored key.
+fn brain_and_runtime(spec: &str) -> Option<(Box<dyn buddy_task::Brain>, tokio::runtime::Runtime)> {
+    let usage = crate::known_folder("LOCALAPPDATA", &["Buddy", "usage.json"])
+        .inspect_err(|e| eprintln!("buddy: {e}"))
+        .ok()?;
+    let (key, rt) = crate::voice::key_and_runtime()?;
+    Some((crate::task::brain(spec, key.expose(), &usage), rt))
 }
 
 pub fn run(action: MemoryAction) -> ExitCode {
@@ -166,6 +192,42 @@ pub fn run(action: MemoryAction) -> ExitCode {
             }
             m.allow(&covers, &class, program, None)
                 .map(|id| println!("Allowed ({id})."))
+        }
+        MemoryAction::Learn { brain, max } => {
+            let Some((brain, rt)) = brain_and_runtime(&brain) else {
+                return ExitCode::from(1);
+            };
+            let l = rt.block_on(buddy_task::learning::distill(brain.as_ref(), &mut m, max));
+            println!(
+                "Learned from {} task(s) in {} brain call(s), {} tokens in, {} out.",
+                l.episodes, l.calls, l.tokens_in, l.tokens_out
+            );
+            println!("  new draft skills: {:?}", l.skills_added);
+            println!("  skills with another verified instance: {:?}", l.instances);
+            println!("  refined skills: {:?}", l.refined);
+            println!("  facts: {:?}", l.facts);
+            for d in &l.dropped {
+                println!("  not kept: {}", line(d, 140));
+            }
+            Ok(())
+        }
+        MemoryAction::Tell { words, brain } => {
+            let Some((brain, rt)) = brain_and_runtime(&brain) else {
+                return ExitCode::from(1);
+            };
+            let c = rt.block_on(buddy_task::learning::correct(
+                brain.as_ref(),
+                &mut m,
+                &words,
+            ));
+            println!("  about you (private): {:?}", c.person_facts);
+            println!("  facts corrected: {:?}", c.fixed_facts);
+            println!("  skills retired: {:?}", c.retired_skills);
+            println!("  ways that don't work: {:?}", c.doesnt_work);
+            for d in &c.dropped {
+                println!("  not kept: {}", line(d, 140));
+            }
+            Ok(())
         }
     };
     match r {

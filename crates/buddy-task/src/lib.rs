@@ -10,6 +10,7 @@ pub mod brains;
 pub mod command;
 pub mod consent;
 pub mod engine;
+pub mod learning;
 pub mod mind;
 pub mod real;
 pub mod safety;

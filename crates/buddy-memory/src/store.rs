@@ -9,8 +9,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::{
-    Caution, Episode, Fact, NewEpisode, NewFact, NewSkill, Permission, Skill, SkillStatus, Source,
-    Subject, Time, Use, now,
+    Caution, Episode, Fact, NewEpisode, NewFact, NewSkill, Permission, Skill, SkillStatus,
+    SkillStep, Source, Subject, Time, Use, now,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -390,6 +390,53 @@ impl Memory {
         let status = s.status;
         self.save_skills()?;
         Ok(status)
+    }
+
+    /// Refines a skill's steps from a verified task that used it (§5.2): the
+    /// steps that worked this time replace the old ones.
+    pub fn refine_skill(
+        &mut self,
+        id: &str,
+        episode: &str,
+        steps: Vec<SkillStep>,
+    ) -> Result<bool, MemoryError> {
+        let used = self
+            .episodes
+            .iter()
+            .any(|e| e.id == episode && e.ending.teaches() && e.skills.iter().any(|s| s == id));
+        if !used {
+            return Err(MemoryError::Refused(format!(
+                "{episode} isn't a verified task that used {id}"
+            )));
+        }
+        let s = self
+            .skills
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| MemoryError::Unknown(id.into()))?;
+        if steps.is_empty() || steps == s.steps {
+            return Ok(false);
+        }
+        s.steps = steps;
+        s.version += 1;
+        s.failed_step = None;
+        if !s.provenance.iter().any(|p| p == episode) {
+            s.provenance.push(episode.into());
+        }
+        self.save_skills()?;
+        Ok(true)
+    }
+
+    /// The person says a skill's way is wrong: it is retired at once, kept
+    /// for reference, never recalled again (their word outranks learning).
+    pub fn retire_skill(&mut self, id: &str) -> Result<(), MemoryError> {
+        let s = self
+            .skills
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| MemoryError::Unknown(id.into()))?;
+        s.status = SkillStatus::Retired;
+        self.save_skills()
     }
 
     /// A standing permission, given explicitly by the person.

@@ -172,7 +172,7 @@ fn skill_text(s: &Skill) -> String {
         SkillStatus::Proven => "proven",
         _ => "draft, a hint only",
     };
-    let mut t = format!("- skill \"{}\" ({status}): {}.", s.name, s.serves);
+    let mut t = format!("- skill {} \"{}\" ({status}): {}.", s.id, s.name, s.serves);
     if !s.params.is_empty() {
         let p: Vec<String> = s
             .params

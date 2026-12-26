@@ -655,11 +655,45 @@ async fn a_followed_skill_learns_from_the_task_and_a_proven_one_allows_longer_bu
             instance: vec!["12".into()],
         })
         .unwrap();
-    let brain = ScriptBrain::new(vec![
+    let follow = |value: &str| {
         (
             "plan",
-            json!({"subgoals": [{"do": "press 1", "done_when": "the display shows 1"}], "skill": id}),
+            json!({"subgoals": [{"do": "press 1", "done_when": "the display shows 1"}], "skill": id,
+                "skill_params": [{"name": "digits", "value": value}]}),
+        )
+    };
+    // The same instance again: still a draft.
+    let brain = ScriptBrain::new(vec![
+        follow("12"),
+        ("burst", json!({"actions": [press(2, "One")]})),
+        ("subgoal_done", json!({"evidence": "1"})),
+        (
+            "done",
+            json!({"summary": "The display shows 1.", "evidence": "1"}),
         ),
+    ]);
+    let mut w = app_world();
+    run_mind(
+        "enter digits on the display: 12",
+        &brain,
+        &mut w,
+        &FakePerson::default(),
+        Some(&mut m),
+        MindLimits::default(),
+        &never(),
+    )
+    .await;
+    assert!(
+        brain.texts()[0].contains(&id),
+        "the planner sees the skill's id to name it"
+    );
+    assert_eq!(
+        m.skills()[0].status,
+        SkillStatus::Draft,
+        "the same instance proves nothing"
+    );
+    let brain = ScriptBrain::new(vec![
+        follow("1"),
         ("burst", json!({"actions": [press(2, "One")]})),
         ("subgoal_done", json!({"evidence": "1"})),
         (

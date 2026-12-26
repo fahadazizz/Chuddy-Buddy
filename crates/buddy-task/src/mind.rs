@@ -137,7 +137,9 @@ pub fn plan_tools() -> Vec<Value> {
     vec![
         json!({"name": "plan", "description": "The subgoals, in order.",
             "parameters": {"type": "object", "properties": {"subgoals": subgoals_schema(),
-                "skill": {"type": "string", "description": "The id of the remembered skill you follow, if any."}},
+                "skill": {"type": "string", "description": "The id of the remembered skill you follow, if any."},
+                "skill_params": {"type": "array", "description": "When following a skill: each of its parameters with its value in this goal.",
+                    "items": {"type": "object", "properties": {"name": {"type": "string"}, "value": {"type": "string"}}, "required": ["name", "value"]}}},
                 "required": ["subgoals"]}}),
         ask_tool(),
         cannot_tool(),
@@ -269,6 +271,9 @@ struct Task<'a> {
     /// Cautions this task learned, for memory.
     new_cautions: Vec<Caution>,
     undo: Vec<UndoStep>,
+    /// The followed skill's parameter values in this goal (§5.2: two
+    /// different instances make a skill proven).
+    instance: Vec<String>,
 }
 
 enum Burst {
@@ -785,6 +790,7 @@ pub async fn run_mind(
             .unwrap_or_default(),
         new_cautions: Vec::new(),
         undo: Vec::new(),
+        instance: Vec::new(),
     };
     world.set_goal(goal);
     let (end, plan, skill) = drive(&mut t, world, memory.as_deref_mut()).await;
@@ -886,6 +892,7 @@ async fn drive(
                 plan = read_subgoals(args.get("subgoals"));
                 skill = Some(text_arg(&args, "skill"))
                     .filter(|s| !s.is_empty() && recalled.contains(s));
+                t.instance = instance_of(t.goal, args.get("skill_params"));
                 if plan.is_empty() {
                     misses += 1;
                     t.note("The plan had no subgoals: give at least one.".into());
@@ -1161,6 +1168,20 @@ async fn drive(
 }
 
 /// The task into memory (§4.8), and how the skill it followed did.
+/// A skill's parameter values for this goal: only values the goal holds,
+/// lowercased, the way a new skill's instance is kept.
+fn instance_of(goal: &str, params: Option<&Value>) -> Vec<String> {
+    let goal = goal.to_lowercase();
+    params
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.get("value").and_then(Value::as_str))
+        .map(|v| v.trim().to_lowercase())
+        .filter(|v| !v.is_empty() && goal.contains(v.as_str()))
+        .collect()
+}
+
 fn record(m: &mut Memory, t: &Task<'_>, plan: &[Subgoal], skill: Option<&str>) {
     for c in &t.new_cautions {
         if let Err(e) = m.add_caution(&c.program, &c.action, &c.seen) {
@@ -1199,7 +1220,11 @@ fn record(m: &mut Memory, t: &Task<'_>, plan: &[Subgoal], skill: Option<&str>) {
     let used = if ending.teaches() {
         Use::Succeeded {
             episode: id,
-            instance: vec![t.goal.to_lowercase()],
+            instance: if t.instance.is_empty() {
+                vec![t.goal.to_lowercase()]
+            } else {
+                t.instance.clone()
+            },
             refined: None,
         }
     } else if ending == Ending::Stopped {
