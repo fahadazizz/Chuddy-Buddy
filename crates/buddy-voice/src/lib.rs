@@ -5,6 +5,7 @@
 //! that URL is never logged and the key is scrubbed from every error.
 
 pub mod agent;
+pub mod heard;
 pub mod protocol;
 pub mod session;
 pub mod tools;

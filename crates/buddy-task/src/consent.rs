@@ -388,6 +388,17 @@ fn dialog_question(view: &View) -> Option<&str> {
         .find(|t| t.contains('?'))
 }
 
+/// The question a control's dialog asks: a standard Windows dialog's, or
+/// any dialog UI Automation marks (WinUI, web pages, Electron) that holds
+/// a question.
+fn question_for(c: Option<&crate::world::Control>, view: &View) -> Option<String> {
+    dialog_question(view).map(str::to_owned).or_else(|| {
+        c?.dialog
+            .as_deref()
+            .and_then(|d| d.split(" | ").find(|t| t.contains('?')).map(str::to_owned))
+    })
+}
+
 /// The front window belongs to a program that changes Windows' settings.
 fn in_system_settings(view: &View) -> bool {
     view.app
@@ -405,7 +416,8 @@ fn by_structure(c: &crate::world::Control, verb: Option<&Verb>, view: &View) -> 
     if button && name.is_empty() && c.value.as_deref().is_none_or(|v| v.trim().is_empty()) {
         return Some("an unlabeled button (Buddy can't tell what it does)".into());
     }
-    if let Some(q) = dialog_question(view) {
+    if let Some(q) = question_for(Some(c), view) {
+        let q = q.as_str();
         let lq = q.to_lowercase();
         let n = name.to_lowercase();
         let discards =
@@ -546,6 +558,69 @@ pub fn needs_yes(action: &Action, view: &View) -> Option<String> {
 /// not answering, the brain opened a made-up "benchform.com", a parked
 /// domain for sale). `goal` and `screen` are what the address is checked
 /// against.
+/// Opening an app the goal doesn't name and that isn't already open needs
+/// a yes: work stays in what the person asked for or has open (seen live:
+/// a task that thought a form hadn't reset opened PowerShell on its own;
+/// from a shell, anything can be run). Files and web addresses have their
+/// own checks.
+pub fn unasked_app(action: &Action, goal: &str, view: &View) -> Option<String> {
+    let Action::Open { what } = action else {
+        return None;
+    };
+    let w = what.trim().trim_matches('"');
+    let l = w.to_lowercase();
+    let path_or_web =
+        l.contains(":\\") || l.contains(":/") || l.starts_with("\\\\") || l.starts_with("www.");
+    if path_or_web || w.is_empty() {
+        return None;
+    }
+    // Words that name no app on their own.
+    const GENERIC: &[&str] = &[
+        "windows",
+        "microsoft",
+        "app",
+        "apps",
+        "the",
+        "new",
+        "and",
+        "for",
+        "desktop",
+        "program",
+        "tool",
+        "tools",
+        "x86",
+        "x64",
+        "preview",
+        "beta",
+        "exe",
+    ];
+    let g = goal.to_lowercase();
+    let words: Vec<String> = l
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() >= 3 && !GENERIC.contains(t))
+        .map(str::to_owned)
+        .collect();
+    let named = words.iter().any(|t| has_phrase(&g, t));
+    let open_now = view
+        .windows
+        .iter()
+        .chain(view.window.iter())
+        .map(|t| t.to_lowercase())
+        .chain(
+            view.app
+                .iter()
+                .map(|a| a.to_lowercase().replace(".exe", "")),
+        )
+        .any(|t| words.iter().any(|w| has_phrase(&t, w)));
+    if named || open_now {
+        return None;
+    }
+    Some(format!(
+        "Open {}, which the goal doesn't name and isn't open",
+        short(w)
+    ))
+}
+
 pub fn unvetted_web(action: &Action, goal: &str, view: &View, screen: &str) -> Option<String> {
     // Open treats only a full address as web; a typed field also takes a
     // bare "example.com".
@@ -687,7 +762,8 @@ fn chord_commits(chord: &str, keys: &str, view: &View, place: &str) -> Option<St
     // In a dialog asking a question, a key answers it: Enter presses the
     // default button (often Yes), Alt+letter picks one. Only moving around
     // or Escape (which declines) is free; Enter or Space on a decline too.
-    if let Some(q) = dialog_question(view) {
+    if let Some(q) = question_for(view.focused(), view) {
+        let q = q.as_str();
         let moves = matches!(
             k.as_str(),
             "escape" | "esc" | "tab" | "shift+tab" | "left" | "right" | "up" | "down"
@@ -1385,6 +1461,68 @@ mod tests {
         v.controls[0].value = Some("guessed-shop.com".into());
         let screen = v.text.clone();
         assert!(unvetted_web(&press(2), "buy a kettle", &v, &screen).is_some());
+    }
+
+    #[test]
+    fn a_question_in_any_marked_dialog_is_held_like_a_windows_one() {
+        // A web page's or app's own dialog: no #32770, the IsDialog mark.
+        let mut v = view(
+            vec![
+                ("button", "Yes, close it", false),
+                ("button", "Keep account", true),
+                ("button", "Next", false),
+            ],
+            &[],
+        );
+        let d =
+            Some("Close account | Are you sure? Your account and data will be removed.".to_owned());
+        v.controls[0].dialog = d.clone();
+        v.controls[1].dialog = d;
+        assert!(needs_yes(&press(1), &v).is_some(), "the answer");
+        assert_eq!(needs_yes(&press(2), &v), None, "the decline");
+        assert_eq!(needs_yes(&press(3), &v), None, "outside the dialog");
+        let enter = Action::Keys {
+            keys: "enter".into(),
+            expect: ExpectSpec::none(),
+        };
+        assert_eq!(needs_yes(&enter, &v), None, "Enter on the decline");
+        v.controls[1].focused = false;
+        v.controls[0].focused = true;
+        assert!(needs_yes(&enter, &v).is_some(), "Enter on the answer");
+        // A dialog without a question (a settings panel) doesn't hold Next.
+        let mut v = view(vec![("button", "Next", false)], &[]);
+        v.controls[0].dialog = Some("Add a device | Choose the kind of device".into());
+        assert_eq!(needs_yes(&press(1), &v), None);
+    }
+
+    #[test]
+    fn opening_an_app_the_goal_doesnt_name_waits_for_a_yes() {
+        let open = |w: &str| Action::Open { what: w.into() };
+        let v = View {
+            window: Some("Bench Form".into()),
+            windows: vec!["bench-files - File Explorer".into()],
+            ..Default::default()
+        };
+        for (what, goal) in [
+            ("powershell", "Reset the Bench Form."),
+            ("Windows PowerShell ISE", "Reset the Bench Form."),
+            ("cmd.exe", "Rename the file"),
+            ("Registry Editor", "Change the wallpaper"),
+            ("Notepad", "Move gamma notes into Archive"),
+        ] {
+            assert!(unasked_app(&open(what), goal, &v).is_some(), "{what}");
+        }
+        for (what, goal) in [
+            ("PowerShell", "Open PowerShell and run dir"),
+            ("Calculator", "Work out 12 times 7 in Calculator"),
+            ("Windows Terminal", "open a terminal"),
+            ("File Explorer", "Rename the file"),
+            ("Bench Form", "Reset it"),
+            (r"C:\notes\plan.txt", "x"),
+            ("https://example.com", "x"),
+        ] {
+            assert_eq!(unasked_app(&open(what), goal, &v), None, "{what}");
+        }
     }
 
     fn view(controls: Vec<(&str, &str, bool)>, texts: &[&str]) -> View {

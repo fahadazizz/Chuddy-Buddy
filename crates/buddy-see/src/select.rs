@@ -30,6 +30,10 @@ pub struct Element {
     /// "Date modified: 12/23/2026 9:07 AM".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub details: Vec<String>,
+    /// The dialog this control sits in (UI Automation's IsDialog, any
+    /// framework): its name and text, so a question it asks can be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialog: Option<String>,
     /// Where text typed "into" this control goes, when that is a field inside
     /// it (a list row's editable Name cell); None: the control itself.
     #[serde(skip)]
@@ -210,6 +214,33 @@ fn nothing_between(kept: &[Element], me: usize, gap: Rect) -> bool {
 }
 
 /// End (exclusive) of each node's subtree in a pre-order list.
+/// The nearest dialog around node `i`, as its name and the texts inside it
+/// (at most 400 characters); None outside any dialog.
+fn dialog_text(nodes: &[UiNode], i: usize, ends: &[usize]) -> Option<String> {
+    let mut at = Some(i);
+    while let Some(k) = at {
+        let n = &nodes[k];
+        if n.dialog {
+            let mut out = n.name.trim().to_owned();
+            for t in &nodes[k + 1..ends[k].min(nodes.len())] {
+                if t.role == Role::Text && !t.name.trim().is_empty() && !out.contains(t.name.trim())
+                {
+                    if !out.is_empty() {
+                        out.push_str(" | ");
+                    }
+                    out.push_str(t.name.trim());
+                }
+                if out.len() > 400 {
+                    break;
+                }
+            }
+            return Some(out.chars().take(400).collect());
+        }
+        at = n.parent.map(|p| p as usize);
+    }
+    None
+}
+
 fn subtree_ends(nodes: &[UiNode]) -> Vec<usize> {
     let mut ends = vec![nodes.len(); nodes.len()];
     let mut open: Vec<usize> = Vec::new();
@@ -480,6 +511,7 @@ pub fn select(nodes: &[UiNode], visible: Rect, limit: usize) -> Selection {
             selected: n.selected,
             expanded: n.expanded,
             details: Vec::new(),
+            dialog: dialog_text(nodes, i, &ends),
             text_node: None,
             named_by_layout: false,
             node: i,
@@ -630,6 +662,7 @@ mod tests {
             expanded: None,
             parent,
             depth,
+            dialog: false,
         }
     }
 
@@ -1214,6 +1247,7 @@ mod tests {
             selected: None,
             expanded: None,
             details: Vec::new(),
+            dialog: None,
             text_node: None,
             named_by_layout: false,
             node: 0,
@@ -1326,6 +1360,25 @@ mod tests {
         let got: Vec<_> = texts.iter().map(|t| t.text.as_str()).collect();
         assert_eq!(got, ["Inbox", "row 0", "row 1"]);
         assert!(truncated);
+    }
+
+    #[test]
+    fn a_control_knows_the_dialog_around_it() {
+        let mut d = node(Role::Pane, "Close account", SCREEN, Some(0), 1);
+        d.dialog = true;
+        let nodes = vec![
+            node(Role::Window, "Page", SCREEN, None, 0),
+            d,
+            node(Role::Text, "Are you sure?", SCREEN, Some(1), 2),
+            node(Role::Button, "Yes, I'm sure", SCREEN, Some(1), 2),
+            node(Role::Button, "Outside", SCREEN, Some(0), 1),
+        ];
+        let ends = subtree_ends(&nodes);
+        assert_eq!(
+            dialog_text(&nodes, 3, &ends).as_deref(),
+            Some("Close account | Are you sure?")
+        );
+        assert_eq!(dialog_text(&nodes, 4, &ends), None);
     }
 
     #[test]

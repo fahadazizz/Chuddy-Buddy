@@ -556,6 +556,7 @@ mod tests {
             checked: None,
             selected: None,
             expanded: None,
+            dialog: None,
             details: Vec::new(),
             text_node: None,
             named_by_layout: false,
@@ -590,6 +591,7 @@ mod tests {
             checked: None,
             selected: None,
             expanded: None,
+            dialog: None,
             details: vec![
                 "Date modified: 12/23/2026 9:07 AM".into(),
                 "Size: 1 KB".into(),

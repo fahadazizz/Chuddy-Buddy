@@ -89,6 +89,7 @@ impl Person for VoicePerson {
     fn confirm<'a>(&'a self, readback: &'a str) -> BoxFut<'a, bool> {
         Box::pin(async move {
             let (tx, rx) = oneshot::channel();
+            let mark = buddy_voice::heard::mark();
             if self
                 .events
                 .send(Event::NeedsYes(readback.to_owned(), tx))
@@ -96,7 +97,30 @@ impl Person for VoicePerson {
             {
                 return false;
             }
-            self.wait(rx).await.is_some_and(|a| clear_yes(&a))
+            let Some(answer) = self.wait(rx).await else {
+                return false;
+            };
+            if !clear_yes(&answer) {
+                return false;
+            }
+            // The model's report alone isn't consent: the person's own
+            // words, as transcribed, must say yes too. The transcription
+            // can trail the reply a moment.
+            for _ in 0..30 {
+                let heard = buddy_voice::heard::since(mark);
+                if heard_yes(&heard) {
+                    return true;
+                }
+                if said_no(&heard) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            tracing::warn!(
+                target: "buddy::task",
+                "a yes was reported, but the person's own words don't say yes: taken as a no"
+            );
+            false
         })
     }
     fn progress(&self, line: &str) {
@@ -107,13 +131,48 @@ impl Person for VoicePerson {
 /// A clear yes: the person's words begin with a yes and take nothing back.
 /// Anything else (a no, a maybe, a question, silence) is not a yes.
 pub fn clear_yes(said: &str) -> bool {
-    let words: Vec<String> = said
-        .to_lowercase()
+    let words = words(said);
+    words.first().is_some_and(|w| YES.contains(&w.as_str()))
+        && !words.iter().any(|w| BACK.contains(&w.as_str()))
+}
+
+const YES: &[&str] = &[
+    "yes",
+    "yeah",
+    "yep",
+    "yup",
+    "sure",
+    "ok",
+    "okay",
+    "confirm",
+    "confirmed",
+    "go",
+    "do",
+    "proceed",
+    "correct",
+    "right",
+    "absolutely",
+    "definitely",
+];
+const BACK: &[&str] = &[
+    "no", "not", "don't", "dont", "never", "wait", "stop", "cancel", "hold", "nope", "but",
+    "maybe", "later", "unless",
+];
+
+fn words(said: &str) -> Vec<String> {
+    said.to_lowercase()
         .split(|c: char| !c.is_alphanumeric() && c != '\'')
         .filter(|w| !w.is_empty())
         .map(str::to_owned)
-        .collect();
-    const YES: &[&str] = &[
+        .collect()
+}
+
+/// The person's transcribed words hold a yes and nothing that takes it
+/// back ("um, yes, go ahead"; not "yes, but wait", not "no").
+pub fn heard_yes(heard: &str) -> bool {
+    // Words that are a yes on their own; "go" and "do" only as "go ahead"
+    // and "do it" ("what do you mean" is no yes).
+    const ALONE: &[&str] = &[
         "yes",
         "yeah",
         "yep",
@@ -123,20 +182,22 @@ pub fn clear_yes(said: &str) -> bool {
         "okay",
         "confirm",
         "confirmed",
-        "go",
-        "do",
         "proceed",
-        "correct",
-        "right",
         "absolutely",
         "definitely",
     ];
-    const BACK: &[&str] = &[
-        "no", "not", "don't", "dont", "never", "wait", "stop", "cancel", "hold", "nope", "but",
-        "maybe", "later", "unless",
-    ];
-    words.first().is_some_and(|w| YES.contains(&w.as_str()))
-        && !words.iter().any(|w| BACK.contains(&w.as_str()))
+    let w = words(heard);
+    let phrase = w.windows(2).any(|p| {
+        matches!(
+            (p[0].as_str(), p[1].as_str()),
+            ("go", "ahead") | ("do", "it")
+        )
+    });
+    (phrase || w.iter().any(|w| ALONE.contains(&w.as_str()))) && !said_no(heard)
+}
+
+fn said_no(heard: &str) -> bool {
+    words(heard).iter().any(|w| BACK.contains(&w.as_str()))
 }
 
 /// Starts a task: its goal, where its events go, and its stop flag.
@@ -448,6 +509,7 @@ mod tests {
                 .await
                 .is_err()
         );
+        buddy_voice::heard::note("yes, send it");
         let end = call(answer, json!({"said": "yes, send it"}), Cancel::default())
             .await
             .unwrap();
@@ -471,6 +533,41 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(end["result"], "declined");
+
+        // The model reports a yes the person never said: a no.
+        let q = call(start, json!({"goal": "third"}), Cancel::default())
+            .await
+            .unwrap();
+        assert!(q["ask_the_person"].is_string());
+        buddy_voice::heard::note("what does it send");
+        let end = call(answer, json!({"said": "yes"}), Cancel::default())
+            .await
+            .unwrap();
+        assert_eq!(end["result"], "declined", "a yes only the model reported");
+    }
+
+    #[test]
+    fn the_persons_own_words_must_hold_a_yes() {
+        for y in [
+            "yes",
+            "um, yes, go ahead",
+            "okay do it",
+            "yeah",
+            "sure thing",
+        ] {
+            assert!(heard_yes(y), "{y}");
+        }
+        for n in [
+            "",
+            "what do you mean",
+            "go back",
+            "no",
+            "yes but wait",
+            "right, what is that",
+            "should I say yes or no",
+        ] {
+            assert!(!heard_yes(n), "{n}");
+        }
     }
 
     #[tokio::test]

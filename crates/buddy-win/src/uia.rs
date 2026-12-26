@@ -62,6 +62,10 @@ pub struct UiNode {
     pub expanded: Option<bool>,
     pub parent: Option<u32>,
     pub depth: u16,
+    /// UI Automation calls it a dialog (IsDialog): standard ones, WinUI
+    /// content dialogs, web pages' dialog and alertdialog roles.
+    #[serde(default)]
+    pub dialog: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,7 +138,7 @@ pub(crate) struct Held {
 /// before it, with room for a look taken while an action is verified.
 const HELD_SNAPSHOTS: usize = 3;
 
-pub(crate) const PROPERTIES: [UIA_PROPERTY_ID; 17] = [
+pub(crate) const PROPERTIES: [UIA_PROPERTY_ID; 18] = [
     UIA_NamePropertyId,
     UIA_ControlTypePropertyId,
     UIA_BoundingRectanglePropertyId,
@@ -152,6 +156,7 @@ pub(crate) const PROPERTIES: [UIA_PROPERTY_ID; 17] = [
     UIA_IsExpandCollapsePatternAvailablePropertyId,
     UIA_IsValuePatternAvailablePropertyId,
     UIA_IsScrollPatternAvailablePropertyId,
+    UIA_IsDialogPropertyId,
 ];
 
 fn init() -> Result<Uia, String> {
@@ -382,6 +387,7 @@ pub(crate) fn node(e: &IUIAutomationElement, parent: Option<u32>, depth: u16) ->
             expanded,
             parent,
             depth,
+            dialog: flag(UIA_IsDialogPropertyId),
         }
     }
 }

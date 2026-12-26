@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use buddy_see::hands::{Changes, Outcome};
 use buddy_task::{
-    Action, BoxFut, Brain, BrainError, Control, End, Limits, Performed, Person, StepAnswer,
-    StepRequest, View, World, run,
+    Action, BoxFut, Brain, BrainError, CheckRequest, Control, End, Limits, Performed, Person,
+    StepAnswer, StepRequest, Verdict, View, World, run,
 };
 use serde_json::{Value, json};
 
@@ -20,6 +20,9 @@ struct FakeBrain {
     script: Mutex<Script>,
     seen: Arc<Mutex<Vec<StepRequest>>>,
     delay: Duration,
+    /// Dones the independent check turns down, before it confirms.
+    reject: Mutex<u32>,
+    checked: Arc<Mutex<Vec<CheckRequest>>>,
 }
 
 impl FakeBrain {
@@ -44,6 +47,8 @@ impl FakeBrain {
             script: Mutex::new(Box::new(f)),
             seen: Arc::default(),
             delay: Duration::ZERO,
+            reject: Mutex::new(0),
+            checked: Arc::default(),
         }
     }
 }
@@ -69,6 +74,24 @@ impl Brain for FakeBrain {
         Box::pin(async move {
             tokio::time::sleep(d).await;
             r
+        })
+    }
+    fn check<'a>(&'a self, req: &'a CheckRequest) -> BoxFut<'a, Result<Verdict, BrainError>> {
+        self.checked.lock().unwrap().push(req.clone());
+        let mut left = self.reject.lock().unwrap();
+        let met = *left == 0;
+        *left = left.saturating_sub(1);
+        Box::pin(async move {
+            Ok(Verdict {
+                met,
+                reason: if met {
+                    "shown".into()
+                } else {
+                    "the screen doesn't show it".into()
+                },
+                tokens_in: 100,
+                tokens_out: 10,
+            })
         })
     }
 }
@@ -311,6 +334,55 @@ async fn done_with_evidence_on_screen_ends_done() {
     assert!(matches!(r.end, End::Done { .. }), "{:?}", r.end);
     assert_eq!(r.steps.len(), 2);
     assert_eq!(r.spoken(), "Display shows 1");
+}
+
+#[tokio::test]
+async fn a_done_the_independent_check_turns_down_is_not_done() {
+    // Seen live: "done: the file does not exist", evidence "7 items" (on
+    // screen, so backed): the check sees the goal (open the file) unmet.
+    let brain = FakeBrain::calls(vec![
+        (
+            "done",
+            json!({"summary": "The file does not exist.", "evidence": "Welcome"}),
+        ),
+        (
+            "done",
+            json!({"summary": "The file does not exist.", "evidence": "Welcome"}),
+        ),
+    ]);
+    *brain.reject.lock().unwrap() = 99;
+    let mut w = app_world();
+    let r = go(&brain, &mut w, &FakePerson::default(), Limits::default()).await;
+    assert!(!matches!(r.end, End::Done { .. }), "{:?}", r.end);
+    assert!(matches!(r.end, End::Unconfirmed { .. }), "{:?}", r.end);
+    let checked = brain.checked.lock().unwrap();
+    assert_eq!(checked[0].evidence, "Welcome");
+    assert!(
+        checked[0].screen.contains("Welcome"),
+        "the check sees the screen"
+    );
+}
+
+#[tokio::test]
+async fn a_done_turned_down_once_is_told_why_and_can_finish() {
+    let brain = FakeBrain::calls(vec![
+        (
+            "done",
+            json!({"summary": "Display shows 1", "evidence": "Welcome"}),
+        ),
+        ("act", press(2)),
+        (
+            "done",
+            json!({"summary": "Display shows 1", "evidence": "1"}),
+        ),
+    ]);
+    *brain.reject.lock().unwrap() = 1;
+    let seen = brain.seen.clone();
+    let mut w = app_world();
+    let r = go(&brain, &mut w, &FakePerson::default(), Limits::default()).await;
+    assert!(matches!(r.end, End::Done { .. }), "{:?}", r.end);
+    let told = seen.lock().unwrap()[1].log.join("\n");
+    assert!(told.contains("independent check"), "{told}");
 }
 
 #[tokio::test]
@@ -1383,7 +1455,7 @@ async fn the_same_action_three_times_is_called_out_even_when_it_changes_things()
         Ok(answer(if n > 6 {
             ("cannot".into(), json!({"reason": "x"}))
         } else if n % 2 == 1 {
-            ("open".into(), json!({"what": "Calculator"}))
+            ("open".into(), json!({"what": "Test App"}))
         } else {
             ("act".into(), press(2))
         }))

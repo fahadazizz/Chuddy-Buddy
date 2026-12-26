@@ -12,7 +12,7 @@ use buddy_see::hands::{Outcome, has_phrase};
 
 use crate::BoxFut;
 use crate::action::{self, Action, Call, ExpectSpec};
-use crate::brain::{Brain, BrainError, StepAnswer, StepRequest};
+use crate::brain::{Brain, BrainError, CheckRequest, StepAnswer, StepRequest};
 use crate::consent;
 use crate::world::{Performed, View, World};
 
@@ -218,6 +218,8 @@ pub async fn run(
     let mut no_progress = 0u32;
     let mut warned = false;
     let mut unbacked = 0u32;
+    // Dones the independent check didn't confirm.
+    let mut rejected = 0u32;
     // Items Buddy's own checks saw disappear from a window that stayed the
     // same (a deleted file leaving its list): what "done" can cite for a
     // removal, which no longer shows on the screen.
@@ -429,12 +431,35 @@ pub async fn run(
                     continue;
                 }
                 if backed(evidence, &view, &gone) {
-                    step.result = "done";
-                    r.steps.push(step);
-                    break End::Done {
-                        summary: summary.clone(),
-                        evidence: evidence.clone(),
-                    };
+                    match confirm_done(brain, goal, summary, evidence, &gone, &view, &mut r).await {
+                        Ok(()) => {
+                            step.result = "done";
+                            r.steps.push(step);
+                            break End::Done {
+                                summary: summary.clone(),
+                                evidence: evidence.clone(),
+                            };
+                        }
+                        Err(why) => {
+                            rejected += 1;
+                            step.result = "unconfirmed";
+                            step.detail =
+                                format!("the check of the screen didn't confirm it: {why}");
+                            log.push(format!(
+                                "{n}. You said done, but an independent check of the current screen \
+                                 did not confirm the goal is met: {}. Finish the goal, or call cannot \
+                                 if it can't be done.",
+                                clip(&why, 200)
+                            ));
+                            r.steps.push(step);
+                            if rejected >= limits.unbacked_done {
+                                break End::Unconfirmed {
+                                    summary: summary.clone(),
+                                };
+                            }
+                            continue;
+                        }
+                    }
                 }
                 unbacked += 1;
                 step.result = "unbacked";
@@ -501,6 +526,7 @@ pub async fn run(
             continue;
         }
         if let Some(readback) = consent::needs_yes(&action, &view)
+            .or_else(|| consent::unasked_app(&action, goal, &view))
             .or_else(|| {
                 consent::unvetted_web(
                     &action,
@@ -696,9 +722,44 @@ async fn conclude(
             Some(End::Cannot { reason: summary })
         }
         Action::Done { summary, evidence } if backed(&evidence, &view, gone) => {
-            Some(End::Done { summary, evidence })
+            match confirm_done(brain, goal, &summary, &evidence, gone, &view, r).await {
+                Ok(()) => Some(End::Done { summary, evidence }),
+                Err(_) => Some(End::Unconfirmed { summary }),
+            }
         }
         _ => None,
+    }
+}
+
+/// The independent check of a "done" (brain.rs, CHECK_SYSTEM): a fresh
+/// request that sees only the goal, the claim, what was removed and the
+/// screen. A done is accepted only when it says the screen shows the goal
+/// met; a failed check is no confirmation (seen live: "done: the file does
+/// not exist", backed by "7 items" on screen).
+async fn confirm_done(
+    brain: &dyn Brain,
+    goal: &str,
+    summary: &str,
+    evidence: &str,
+    gone: &[String],
+    view: &View,
+    r: &mut TaskReport,
+) -> Result<(), String> {
+    let req = CheckRequest {
+        goal: goal.to_owned(),
+        summary: summary.to_owned(),
+        evidence: evidence.to_owned(),
+        removed: gone.to_vec(),
+        screen: screen_text(view),
+        image: view.image.clone(),
+    };
+    match brain.check(&req).await {
+        Ok(v) => {
+            r.tokens_in += v.tokens_in;
+            r.tokens_out += v.tokens_out;
+            if v.met { Ok(()) } else { Err(v.reason) }
+        }
+        Err(e) => Err(format!("the check couldn't run ({e})")),
     }
 }
 

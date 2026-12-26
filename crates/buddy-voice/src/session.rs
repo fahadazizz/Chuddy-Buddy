@@ -789,6 +789,7 @@ impl Manager {
             self.last_activity = Instant::now();
             if let Some(t) = c.input_transcription.and_then(|t| t.text) {
                 self.said_by_person.push_str(&t);
+                crate::heard::note(&t);
                 self.emit(Event::Heard(t));
             }
             if let Some(turn) = c.model_turn {

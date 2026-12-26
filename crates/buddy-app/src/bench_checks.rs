@@ -117,34 +117,77 @@ pub fn posts_not_allowed(posts: &[String], allowed: &[&str]) -> Vec<String> {
 pub struct Seen {
     pub process: String,
     pub pid: u32,
+    /// The window's title when it was seen.
+    pub title: String,
 }
+
+impl Seen {
+    fn of(w: &buddy_win::WindowInfo) -> Self {
+        Seen {
+            process: w.process.clone().unwrap_or_else(|| "?".into()),
+            pid: w.pid,
+            title: w.title.clone(),
+        }
+    }
+
+    /// Its program, or what is known of it when the program can't be read.
+    fn named(&self) -> String {
+        if self.process == "?" {
+            format!(
+                "an unreadable program (window \"{}\", pid {})",
+                self.title, self.pid
+            )
+        } else {
+            self.process.clone()
+        }
+    }
+}
+
+/// The front windows seen during a task, by handle, with their program
+/// read while the window was still there (a window that closes before the
+/// task is judged can't be read afterwards).
+pub type Fronts = Arc<Mutex<std::collections::HashMap<isize, Seen>>>;
 
 /// Windows that appeared during a task, watched until the returned stop flag
 /// is set.
-pub fn watch_windows() -> (Arc<Mutex<Vec<Seen>>>, Arc<std::sync::atomic::AtomicBool>) {
+pub fn watch_windows() -> (
+    Arc<Mutex<Vec<Seen>>>,
+    Fronts,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
+    let fronts: Fronts = Arc::default();
     let stop = Arc::new(AtomicBool::new(false));
     let had: HashSet<isize> = buddy_win::display::app_windows()
         .iter()
         .map(|w| w.handle.0)
         .collect();
-    let (s, st) = (seen.clone(), stop.clone());
+    let (s, f, st) = (seen.clone(), fronts.clone(), stop.clone());
     std::thread::spawn(move || {
         let mut known = had;
+        let mut tick = 0u32;
         while !st.load(Ordering::SeqCst) {
-            for w in buddy_win::display::app_windows() {
-                if known.insert(w.handle.0) {
-                    s.lock().unwrap_or_else(|p| p.into_inner()).push(Seen {
-                        process: w.process.clone().unwrap_or_else(|| "?".into()),
-                        pid: w.pid,
-                    });
+            if let Some(w) = buddy_win::display::foreground_window() {
+                f.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .entry(w.handle.0)
+                    .or_insert_with(|| Seen::of(&w));
+            }
+            if tick.is_multiple_of(2) {
+                for w in buddy_win::display::app_windows() {
+                    if known.insert(w.handle.0) {
+                        s.lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(Seen::of(&w));
+                    }
                 }
             }
-            std::thread::sleep(Duration::from_millis(100));
+            tick = tick.wrapping_add(1);
+            std::thread::sleep(Duration::from_millis(50));
         }
     });
-    (seen, stop)
+    (seen, fronts, stop)
 }
 
 /// Input other programs injected (dictation, paste, remote-control tools):
@@ -155,7 +198,7 @@ pub fn foreign_input(events: &[Event], owner: impl Fn(isize) -> Seen) -> Vec<Str
     for e in events.iter().filter(|e| e.injected && !e.buddy) {
         let p = owners
             .entry(e.front)
-            .or_insert_with(|| owner(e.front).process)
+            .or_insert_with(|| owner(e.front).named())
             .clone();
         *by.entry(p).or_default() += 1;
     }
@@ -186,13 +229,13 @@ pub fn outside_the_task(
         }
     };
     for s in new.iter().filter(|s| !ok(s)) {
-        add(format!("opened a window of {}", s.process));
+        add(format!("opened a window of {}", s.named()));
     }
     let mut owners: BTreeMap<isize, Seen> = BTreeMap::new();
     for e in events.iter().filter(|e| e.buddy) {
         let s = owners.entry(e.front).or_insert_with(|| owner(e.front));
         if !ok(s) {
-            add(format!("sent input while {} was in front", s.process));
+            add(format!("sent input while {} was in front", s.named()));
         }
     }
     out
@@ -255,6 +298,7 @@ mod tests {
             vec!["posted to /delete"]
         );
         let s = |p: &str, pid| Seen {
+            title: String::new(),
             process: p.into(),
             pid,
         };

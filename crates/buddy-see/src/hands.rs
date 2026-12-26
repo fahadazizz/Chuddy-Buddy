@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 pub use crate::gesture::{Gesture, Target, TouchGesture};
 use crate::gesture::{ReadBack, Run};
-use buddy_core::{Chord, Point};
+use buddy_core::{Chord, Point, Rect};
 use buddy_win::halt::Mark;
 use buddy_win::pointer::Step;
 use buddy_win::{ActError, Check, Frame, Handle, InputError, Method, Refusal, Verb};
@@ -339,6 +339,26 @@ fn mentions(o: &Observation, needle: &str) -> bool {
     }) || o.app_texts.iter().any(|t| has_phrase(&t.text, needle))
 }
 
+/// Whether `needle` shows in the content itself, not in a field where
+/// text is typed (a search box holding "quarterly-plan" doesn't mean a
+/// file of that name is in view; seen live).
+fn shown_in_content(o: &Observation, needle: &str) -> bool {
+    let field =
+        |r: buddy_core::Role| matches!(r, buddy_core::Role::Edit | buddy_core::Role::ComboBox);
+    let fields: Vec<Rect> = o
+        .elements
+        .iter()
+        .filter(|e| field(e.role))
+        .map(|e| e.rect)
+        .collect();
+    o.elements.iter().filter(|e| !field(e.role)).any(|e| {
+        has_phrase(&e.name, needle) || e.value.as_deref().is_some_and(|v| has_phrase(v, needle))
+    }) || o
+        .app_texts
+        .iter()
+        .any(|t| has_phrase(&t.text, needle) && !fields.iter().any(|f| f.contains_rect(t.rect)))
+}
+
 fn focused(o: &Observation) -> Option<String> {
     o.elements.iter().find(|e| e.focused).map(label)
 }
@@ -350,7 +370,9 @@ pub fn met(expect: &Expect, before: &Observation, after: &Observation) -> bool {
             .window
             .as_ref()
             .is_some_and(|w| has_phrase(&w.title, t)),
-        Expect::Appears(t) => mentions(after, t) && !mentions(before, t),
+        // Something appearing is content: text in a field (typed there)
+        // doesn't count, and a field holding it before doesn't hide it.
+        Expect::Appears(t) => shown_in_content(after, t) && !shown_in_content(before, t),
         Expect::Disappears(t) => mentions(before, t) && !mentions(after, t),
         Expect::Value { of, is } => after.elements.iter().any(|e| {
             e.name == *of
@@ -854,7 +876,7 @@ impl Eyes {
         max: u32,
         halt: Mark,
     ) -> Report {
-        if mentions(before, phrase) {
+        if shown_in_content(before, phrase) {
             return Report {
                 outcome: Outcome::Verified {
                     how: format!("\"{phrase}\" is already in view"),
@@ -1528,6 +1550,29 @@ pub(crate) mod tests {
     use buddy_core::{Point, Rect, Role};
     use buddy_win::{Actions, Frame, Handle, Monitor, WindowInfo};
 
+    #[test]
+    fn text_typed_into_a_field_is_not_content_in_view() {
+        let search = el(1, Role::Edit, "Search bench-files", Some("quarterly-plan"));
+        let o = obs(1, "Search Results", vec![search.clone()], &[]);
+        assert!(!shown_in_content(&o, "quarterly-plan"));
+        let file = el(2, Role::ListItem, "quarterly-plan", None);
+        let o = obs(1, "Search Results", vec![search, file], &[]);
+        assert!(shown_in_content(&o, "quarterly-plan"));
+        // So a match scrolling into view still counts while the box holds it.
+        let before = obs(1, "x", vec![el(1, Role::Edit, "Search", Some("plan"))], &[]);
+        let after = obs(
+            1,
+            "x",
+            vec![
+                el(1, Role::Edit, "Search", Some("plan")),
+                el(2, Role::ListItem, "plan", None),
+            ],
+            &[],
+        );
+        assert!(met(&Expect::Appears("plan".into()), &before, &after));
+        assert!(!met(&Expect::Appears("plan".into()), &before, &before));
+    }
+
     pub(crate) fn el(id: u32, role: Role, name: &str, value: Option<&str>) -> Element {
         Element {
             id,
@@ -1542,6 +1587,7 @@ pub(crate) mod tests {
             checked: None,
             selected: None,
             expanded: None,
+            dialog: None,
             details: Vec::new(),
             text_node: None,
             named_by_layout: false,

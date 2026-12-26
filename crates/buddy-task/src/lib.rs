@@ -13,7 +13,7 @@ pub mod real;
 pub mod world;
 
 pub use action::{Action, Call, ExpectSpec};
-pub use brain::{Brain, BrainError, StepAnswer, StepRequest};
+pub use brain::{Brain, BrainError, CheckRequest, StepAnswer, StepRequest, Verdict};
 pub use engine::{End, Limits, Person, StepLog, TaskReport, run};
 pub use world::{Control, Performed, View, World};
 

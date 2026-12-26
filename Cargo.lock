@@ -107,6 +107,7 @@ dependencies = [
  "anyhow",
  "base64",
  "buddy-core",
+ "buddy-memory",
  "buddy-see",
  "buddy-task",
  "buddy-voice",
@@ -131,6 +132,15 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
+]
+
+[[package]]
+name = "buddy-memory"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

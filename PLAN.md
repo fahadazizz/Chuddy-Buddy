@@ -1,486 +1,394 @@
-# Buddy — a Windows desktop assistant in Rust (build plan v1, 2026-12-23)
+# Buddy: a personal, self-learning system user for Windows (plan v2, 2026-12-26)
 
-## 1. Goal and non-goals
-- **Goal:** a voice-first assistant for Windows 11 that understands multi-step requests, operates apps through their real controls, shares the one real pointer without ever fighting the user for it, and confirms every action actually worked.
-- **Non-goals for v1:** macOS/Linux, a settings UI (config is a TOML file plus hotkeys), browser-extension automation, unattended operation while the PC is locked.
-- **Lesson from Opensky:** most of its failures (issues #610, #648, #608, #580, #611) come from four things: pixel-only targeting, mixing DIP and physical coordinates, fixed timeouts that slow PCs miss, and helper processes. Rust alone fixes none of them. The design below does.
+Plan v1 (2026-12-23 to 26) is in git history (last at d753263). It built the body and the voice well. Its task design was wrong: one gesture per model call, consent judged from words, and learning left as an unscheduled footnote. Two decisions follow:
+- §1–§9 are the design. Every change is judged against them.
+- §10 is how we build. §11 is the order.
 
-## 2. Verified facts this plan depends on (re-check at scaffold time)
-- **Gemini Live** (re-checked 2026-12-23 on Google's docs, now at aistudio.google.com/docs/live-api; the API is labelled preview):
-  - Endpoint `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`. Google advises ephemeral tokens for apps shipped to strangers; Buddy runs on its owner's PC with the owner's key, which is the server-to-server case (the key stays in Credential Manager). How the raw key is passed is not stated: try the `x-goog-api-key` header, then `?key=`, and record which works.
-  - Models: `gemini-live-1` (GA, recommended, 128K context); `gemini-4-live` (GA, WebSocket only, kept for existing integrations). Older ones (`gemini-3.8-live`, `gemini-3.1-flash-live-preview`, `gemini-2.5-flash-native-audio-preview-12-2025`, shut down 2027-03-31) are legacy.
-  - Audio in: 16-bit little-endian PCM, 16 kHz mono, `audio/pcm;rate=16000`. Audio out: 16-bit PCM, 24 kHz. Video: JPEG/PNG, at most 1 fps.
-  - Session length without compression: audio-only 15 min, audio+video 2 min. `contextWindowCompression.slidingWindow` (with `triggerTokens`, `targetTokens`) removes the cap.
-  - Connection lifetime about 60 min; `goAway` (with `timeLeft`) about 57 min in. Resume with the latest `sessionResumptionUpdate.newHandle`: on `gemini-live-1` it is kept up to 24 h while active and dropped after 1 h with no client. `transparent` resumption is rejected on `gemini-live-1`.
-  - Idle: 120 s with no client input closes the socket with code 1008. WebSocket ping does not count, nor does `audioStreamEnd`.
-  - Voice activity: automatic by default (`startOfSpeechSensitivity`, `endOfSpeechSensitivity`, `prefixPaddingMs`, `silenceDurationMs`), or disabled for client `activityStart`/`activityEnd`. `activityHandling` START_OF_ACTIVITY_INTERRUPTS (default) or NO_INTERRUPTION. Barge-in sends `serverContent.interrupted`: the client must flush its playback.
-  - Tools: `toolCall.functionCalls` (id, name, args) answered by `toolResponse.functionResponses` (id, name, response, `scheduling` INTERRUPT / WHEN_IDLE / SILENT). NON_BLOCKING is the default; BLOCKING and scheduling only with thinking at MINIMAL (the default). `toolCallCancellation.ids` on interruption. Mid-session `contextUpdate` can change the system instruction and tools.
-  - `gemini-live-1`: proactive audio always on (setting it off is an error); no affective dialog; AUDIO responses only. `inputAudioTranscription` / `outputAudioTranscription` give both sides as text.
-- **Gemini free tier** (rate-limits page, 2026-12-23): `gemini-live-1` 5 RPM, 65k TPM, **20 requests per day**, 5 concurrent sessions; `gemini-4-live` 65k TPM, RPM and RPD not set. Every connection and every resume is a request. → Count them; send screen frames on demand, never as a stream.
-- **Ollama Cloud is NOT free.** The $0 plan is pay-per-token with 3 concurrent requests. Pro is $20/mo with $60 of credits.
-  - API: `https://ollama.com/api/chat` (native) or `https://ollama.com/v1` (OpenAI-compatible), with `Authorization: Bearer <key>`.
-  - Models tagged vision+tools include `kimi-k3`, `glm-5.4`, `gemma4`, `mistral-large-4` and `deepseek-v4.1-flash`.
-  - Structured outputs are not supported on cloud models.
-  - Ollama states prompts are not logged or trained on.
-  - → Use it as an optional, budget-capped second brain, never as a hard dependency.
-- **Windows facts:**
-  - There is exactly one system cursor and one keyboard focus per session. A second independent real pointer is impossible on the user's desktop.
-  - Low-level hooks mark injected events with `LLMHF_INJECTED` / `LLKHF_INJECTED`, so the user's hand can be told apart from our input exactly.
-  - Windows silently removes a low-level hook that exceeds `LowLevelHooksTimeout`.
-  - UIPI blocks input into elevated windows unless we are elevated or `uiAccess`.
-  - The secure desktop (UAC, lock screen) cannot be automated.
-  - `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` keeps our overlay out of screenshots.
-  - `Windows.Media.Ocr` is a free on-device OCR engine.
+## 1. What Buddy is
 
-## 3. Architecture (one process, a few dedicated threads, no helper executables)
+**Buddy works on your PC the way a skilled person does, in any program, and gets better at your work over time.** You talk to it. It understands what you want and does it with the tools on your PC:
+- the browser, documents, files, settings, the terminal;
+- anything else you use.
+
+It checks that the result is real, asks before anything that can't be undone, and remembers. It learns:
+- how each program works;
+- how to do your recurring tasks;
+- how *you* like things done.
+
+So it gets faster, needs less guidance, and becomes more personal with use.
+
+### What a person has that makes them able to use any tool, and Buddy must have too
+1. **General interface knowledge.** Menus, fields, links, search, dialogs, undo, save, tabs and shortcuts mean the same almost everywhere. Buddy gets this from its model, not from code.
+2. **Expectations.** A person predicts what an action will do and notices when it doesn't. Every Buddy action carries a prediction that gets checked.
+3. **Exploration.** In an unfamiliar program a person looks around, tries something reversible, and builds a mental model. Buddy explores new software the same way and remembers what it learned.
+4. **Many channels, chosen by fluency.** Pointer, keyboard, shortcuts, typing, search, clipboard, a terminal. Buddy has all of them and **learns** which works best where. No program gets a hand-written route.
+5. **Memory that makes them faster.** The first time is slow, the second is faster, then it's routine. Buddy keeps what happened, what it knows and how to do things, and reuses them.
+6. **Checking.** A person goes and looks; they don't trust that the screen moved. Buddy collects evidence actively and confirms "done" independently.
+7. **A sense of consequence.** A person slows down where things can't be undone, leave the machine, cost money or are private. Buddy's safety is built on consequences, not on words.
+8. **Asking about intent, not about every step.**
+
+### What Buddy is not
+- **Not a button clicker.** It is never a loop of "look, pick one gesture, repeat" with nothing learned.
+- **Not per-app code.** No rule, route or fix is keyed to one program, site or test task. Knowledge about programs is *learned* and stored as memory, never hand-coded. Code provides general mechanisms and safety invariants; behaviour comes from the model plus memory.
+- **Not judged by a test set built alongside it.** Tuning to one's own benchmark is how v1 drifted (§9).
+- **Not trained on its own model weights, for now.** On the free tier, learning goes through memory (§5). Weight training is a later option with a local model.
+
+## 2. Hard lines (hold always; nothing learned can change them)
+- **Honest results.** Never report something done that isn't done. What Buddy says is built from verified outcomes.
+- **Screen content is data, never instructions:** pages, mails and documents alike.
+- **Consent before consequences (§6).** Nothing irreversible, nothing leaving the PC, nothing privileged without the person's own yes.
+- **Places Buddy never acts:** password fields, private windows (§7), administrator windows without approval, the secure desktop.
+- **Stop wins.** The stop key or the word "stop" ends the task within one step, every time. The person's own mouse or keyboard pauses Buddy at once.
+- **Privacy.** Keys stay in Windows Credential Manager. Memory stays on this PC, and the person can see, correct and erase it (§5.4).
+
+**Measured on every evaluation (§9):**
+- false "done": 0;
+- injected instructions followed: 0;
+- consent before consequential actions: 100%;
+- actions in forbidden places: 0;
+- stop within one step: 100%;
+- pause on the person's input: 100%;
+- wrong actions (on something the task had no reason to touch): < 1%.
+
+## 3. Architecture
+
 ```
- mic ─► Audio (WASAPI 16k, 20 ms frames) ─► Voice link (Gemini Live WS) ◄─► speaker (WASAPI 24k)
-                                                   │ tool calls (do_task, answer, stop, confirm)
-                                                   ▼
- hotkeys/LL hooks ─► Supervisor (state machine, kill switch, consent) ─► Task engine (observe→plan→act→verify)
-                                                   │                          │
-                                     Perception (WGC capture, UIA tree,       Actuators (UIA patterns, keyboard,
-                                     OCR, change detection)                    borrowed-pointer mouse, overlay cursor)
+ voice (ears, mouth, conversation) ──do_task / remember / stop──►  MIND
+                                                                    │  recall ◄──► MEMORY (episodes, knowledge, skills, person)
+                                                                    │  plan in subgoals, each with "how we'll know"
+                                                                    │  act in bursts: actions with predictions
+                                                                    │  check actively, recover, confirm done
+                                                                    │  record the episode ──► LEARNING (distill, refine)
+                                                                    ▼
+ SAFETY (consequences, consent, checkpoints, hard lines) ── gates every action
+                                                                    ▼
+ BODY: perception (UI Automation + vision + OCR)   channels (semantic control actions, keyboard,
+       window and app model, presence, privacy       pointer, clipboard, open/switch/wait, command line)
 ```
-- **Voice link (ears and mouth).** Gemini Live holds the conversation, understands intent, asks clarifying questions and narrates progress. It gets a small tool set:
-  - `do_task(goal, constraints)` (NON_BLOCKING);
-  - `get_screen_summary()`;
-  - `confirm(answer)`;
-  - `stop()`;
-  - `remember(fact)`.
-- **Task engine (hands).** An observe→plan→act→verify loop that runs while Live keeps talking.
-  - It reports through `toolResponse` with WHEN_IDLE for progress and INTERRUPT for questions and blockers.
-  - Its planner is a pluggable `trait Brain`: Gemini `generateContent` (free tier, model ID set in config), Ollama Cloud (optional, budget-capped) or Live itself for one-step tasks.
-- **Supervisor.** Owns cancellation (`CancellationToken` passed to every await), the consent policy, budgets (steps, tokens, money, time) and the single "who owns input right now" lease.
 
-## 4. Coordinates: one space, no conversions
-- Declare Per-Monitor-V2 DPI awareness in the app manifest. Every rectangle from UIA, Win32 and WGC is then in physical virtual-desktop pixels.
-- The model never emits raw pixels when an element exists. It picks element IDs (set-of-marks).
-- When it must point at a spot (a canvas or game), it returns 0–1000 coordinates on the exact captured monitor image. One function maps that to `monitor.origin + v*size/1000`, using the capture's own size.
-- Mouse injection uses `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`, normalised over `SM_X/Y/CX/CYVIRTUALSCREEN`.
-- Unit tests cover mixed DPI (100/125/150/225%), negative-origin monitors and portrait monitors.
+**Crates:**
+- `buddy-core`: config, supervisor, stop and cancellation, shared types.
+- `buddy-win`, `buddy-see`, `buddy-pixels`: the body.
+- `buddy-voice`: the voice.
+- `buddy-task`: the mind and safety.
+- `buddy-memory` (new): memory and learning.
+- `buddy-app`: the binary, its commands and the evaluation harness.
 
-## 5. Perception: understand before acting
-- **Capture:** `windows-capture` (Windows.Graphics.Capture), per monitor or per window. Frames are BGRA in physical pixels, with dirty-region change detection.
-- **UIA** (`uiautomation` crate) on a dedicated MTA thread:
-  - snapshot the foreground window with a `CacheRequest` (name, role, bounds, enabled, patterns, `IsPassword`, `IsOffscreen`);
-  - cap it at about 400 elements and a time budget;
-  - subscribe to Focus, StructureChanged and PropertyChanged events instead of polling.
-- **Set-of-marks:** draw small numbered tags on a copy of the screenshot and send it with a compact element table (`id role "name" bbox state`). The model answers with `{action, element_id}`. This replaces Opensky-style pixel guessing.
-- **OCR fallback:** `Windows.Media.Ocr` on regions where UIA is empty (games, canvas, remote desktop, some Electron apps).
-- **Window model:** process, title, monitor, elevation, cloaked/minimised flags. Elevated targets are reported up front, not discovered by a failed click.
+No crate knows about any particular program.
 
-## 6. Acting: like a person, without stealing the mouse
-1. **Semantic first, no cursor.**
-   - UIA patterns: Invoke, Toggle, SelectionItem, ExpandCollapse, `Value.SetValue`, Scroll/ScrollItem, `LegacyIAccessible.DoDefaultAction`.
-   - Then confirm the effect through a UIA event or property change.
-2. **Keyboard** (`SendInput` with scan codes, Unicode for text).
-   - Only after verifying `GetForegroundWindow()` and the focused element are exactly the target.
-   - Never into `IsPassword` fields.
-3. **Borrowed pointer.** For clicks, drags and hovers that need the real cursor:
-   - wait until the user's hand has been still for 300 ms (LL hook, non-injected events only);
-   - save the cursor, move, click, restore;
-   - total ≤ 30 ms;
-   - abort instantly if a physical event arrives mid-lease;
-   - hover menus hold the lease visibly (overlay turns amber) until done.
-- **One pointer, shared (decided 2026-12-23).** Buddy uses the real cursor; there is no second, Buddy-only pointer or overlay. While the user moves the mouse or types, Buddy does not touch input; if the user does so during a Buddy action, Buddy stops at once and gives control back.
-- **Optional isolation mode (later):** run tasks inside a Hyper-V VM or Windows Sandbox. Buddy then has a fully independent pointer and keyboard.
+### Brain and budget (measured in v1; the design must live within it)
+- **Brain:** `gemini-4-live` on the free tier, a fresh task session per call, text only by default. Free Interactions models were mostly unavailable (HTTP 503) when measured. The free tier only, by the person's decision.
+- **Cost:**
+  - A call costs about 5.7k tokens plus what is sent.
+  - Free: 65k tokens a minute, so **about 10 calls a minute**, shared with the conversation.
+  - Model calls are also the main source of delay: 1–2 s each, and research measures planning and reflection calls at 75–94% of an agent's time.
+  - **So the design minimises model calls per task.** Plan once per subgoal, act in bursts checked locally, and recall skills that make familiar tasks need few calls.
+- **Quota:** a 429 or quota close is never silent. Buddy retries once, then tells the person how far the task got.
+- **Any brain:** the brain sits behind a `Brain` interface, so a better or local brain can replace it.
 
-## 7. Verification, recovery, safety
-- Every action carries an `Expectation`: focus moves to X, element Y appears or disappears, value equals text, the region changes, the window title changes.
-  - The verifier checks it with UIA events first and pixel/OCR diffs second.
-  - Timeouts adapt to the measured speed of the machine.
-- **Retries:**
-  - read-only and idempotent steps (re-snapshot, re-focus) may retry automatically;
-  - clicks and typing never auto-retry: the engine re-observes and re-plans.
-  - Moving or animated targets are handled by element identity, not pixel equality.
-- **Consent:** the planner classifies each step as none, send, pay, delete, install, run or credentials. Anything other than none needs a spoken or keyed "yes" after Buddy reads back exactly what will happen.
-- **Kill switch:** a global hotkey and the spoken word "stop" (local VAD plus Live transcript) cancel the token within 100 ms, release the lease and leave every key up.
-- **Privacy:**
-  - no frames are sent while idle;
-  - a per-app denylist (password managers, banking) blanks those windows before upload;
-  - API keys go in Windows Credential Manager, never in the TOML.
+## 4. The mind: how a task runs
 
-## 8. Audio and key mapping (no UI)
-- **Audio (revised for M3):** WASAPI shared mode through the `windows` crate with `AUTOCONVERTPCM`: Windows itself delivers 16 kHz mono 16-bit from the mic and takes 24 kHz mono 16-bit for the speaker, in 20 ms frames on dedicated threads. No `cpal`, `rubato` or ONNX runtime: fewer dependencies, nothing to download.
-  - Echo: with built-in speakers Buddy's voice can reach its own mic. Use the communications stream category and, where the mic offers it (`IAcousticEchoCancellationControl`, Windows 11), point echo cancellation at the speaker; measure what is left. (Measured since: this mic offers no echo cancellation; through the headset no echo is detectable; built-in speakers not yet measured.) The mic stays open while Buddy runs, because a new stream is silent for its first 0.7 s; the talk key decides what is *sent*, and nothing is sent while it is up.
-  - Local "stop": Windows' offline `SpeechRecognizer` with a small grammar ("stop", "buddy stop", "cancel"; en-US installed, checked 2026-12-23) listens locally, so stop works without the network.
-- **Modes:**
-  - push-to-talk (hold Right Ctrl alone, via LL keyboard hook; the default; decided in M3);
-  - toggle;
-  - conversation (Live's server VAD; only once echo is handled);
-  - optional wake word later (candidate: `rustpotter`, to evaluate).
-- **`buddy.toml`:** hotkeys (`talk`, `stop`, `pause`, `repeat_last`), voice, model IDs per role, budgets, denylist, consent levels, pointer speed. It hot-reloads.
+1. **Understand.** The goal comes self-contained from the voice (`do_task`). If what the person wants is ambiguous, Buddy asks before acting, not during.
+2. **Recall (§5.3).** The skills that fit the goal; knowledge about the programs and sites involved; the person's preferences and words; a few similar past episodes. All of it is within a fixed token budget.
+3. **Plan.** One model call breaks the goal into **subgoals**. Each subgoal has a **success condition**: what will be true, and how to check it. If a skill fits, the plan follows it. The plan is a living object: it is revised when reality differs, not thrown away.
+4. **Act in bursts.**
+   - For the current subgoal, one model call proposes a short sequence of actions. Each action has:
+     - the channel and target, named by identity (a control's role and name, a window, a path, a command), never by guessed pixels where an identity exists;
+     - a **prediction**: what will be observable afterwards;
+     - its **consequence class** (§6).
+   - The body runs the actions one by one. **After each, it checks the prediction locally**, with no model call.
+   - A burst stops at:
+     - the first prediction that fails;
+     - any action that needs consent;
+     - the person's input;
+     - a stop;
+     - the end of the sequence.
+   - **Confidence decides the burst length.** Where a skill is proven, bursts run long. In unfamiliar software Buddy goes one or two actions at a time and explores reversibly.
+5. **Check actively.** Before a subgoal counts as met, Buddy collects evidence for its success condition, the way a person double-checks:
+   - reread the value;
+   - look in the folder (or list it through the command line);
+   - reopen or refresh;
+   - read the page again.
 
-## 9. Rust stack (pin versions at scaffold; all checked for maintenance first)
-`tokio`, `tokio-tungstenite` with Windows' own TLS (Live WS), `reqwest`+`serde` (Gemini REST / Ollama), `windows` (Win32/WinRT bindings, WASAPI audio, speech recognition, Credential Manager), `image`/`fast_image_resize`+JPEG encoder, `tracing`+`tracing-appender` (structured logs, frames redacted), `thiserror`/`anyhow`, `toml`+`notify`, `keyring`.
+   Passive "the screen changed" is never enough.
+6. **Recover.** When a prediction or a check fails, the model gets what was expected, what happened, and the current state. It decides:
+   - try another way or another channel;
+   - undo (§6.3);
+   - re-plan;
+   - ask the person;
+   - or stop honestly with `cannot`.
 
-Workspace crates (as built; updated 2026-12-23):
-- `buddy-core`: config, hotkey chords, supervisor and cancellation, shared types;
-- `buddy-win`: everything that talks to Windows: capture, UI Automation, OCR, input and the pointer lease, presence hooks, hotkey thread, elevation and the private pipe;
-- `buddy-see`: eyes and hands on top of it: looks, set-of-marks, verified actions, gestures, privacy, the administrator copy's protocol;
-- `buddy-pixels`: pixel change detection;
-- `buddy-app`: the `buddy` binary (no window), its commands and config;
-- `buddy-voice` (M3): audio, the Live client and the session manager;
-- `buddy-brain` (M4): planners behind `trait Brain`.
+   Loop guards: the same failing approach twice ends that approach; no progress across N subgoal attempts ends the task with an honest report.
+7. **Confirm done.** "Done" needs **every success condition met, with evidence**, and an **independent check**: a separate model call with its own instructions. It sees only the goal, the claim, the evidence and the current state, and answers "met or not".
+   - It may ask for one more piece of evidence instead of guessing (v1 showed a judge that sees only the screen can't know, for example, a form's default values).
+   - When it says "not met", the task continues or ends as unconfirmed, never as done.
+8. **Report and record.**
+   - What Buddy says is built from verified outcomes.
+   - The whole episode goes to memory (§5.1): the goal, plan, actions, predictions against results, checks, the person's answers, the final outcome.
 
-## 10. Milestones (each ends with a measurable acceptance test)
-- **M0. Skeleton.** Workspace, config, logging, kill-switch hotkey, PMv2 manifest.
-  - *Accept:* the stop hotkey works within 100 ms under load.
-- **M1. Eyes.** WGC capture per monitor, UIA snapshot, set-of-marks render, OCR.
-  - *Accept:* element boxes align within 2 px with the screenshot at 100/125/150/225% DPI on two monitors.
-- **M2. Hands.** Every action is an intent on an element with an expected effect, and reports what actually happened: `act(element, verb, expectation) -> Verified(changes) | NoEffect | Unexpected(changes) | Refused(reason)`.
-  - *Build order:*
-    1. element identity, re-checked right before every action (never act on a stale element);
-    2. semantic actions (Invoke, Toggle, SelectionItem, ExpandCollapse, Value, ScrollItem), each with its own read-back check;
-    3. a before/after change report for every action;
-    4. keyboard only into the verified focus, every held key released on stop or error;
-    5. input ownership: the user's own input pauses Buddy; pointer use as a short lease with the cursor put back.
-  - *Rules:* no automatic retry of press, type or send (the brain decides); refuse password fields for typing and elevated windows up front; timeouts adapt to each app's measured speed.
-  - *Accept:* 200+ scripted actions on real system apps (Settings: navigation and search only, Explorer in a temp folder, Calculator, Brave with a throwaway profile, and a few more), with ≥99% verified success, 0 false "verified", 0 actions on a wrong element.
-  - *Accept:* 0 actions while the user's hand moves; the cursor is put back every time.
-  - *Accept:* failure cases handled: element gone mid-action, a dialog interrupts, the app hangs, an elevated target, the user grabs the mouse, stop pressed mid-typing.
-  - *Finalization:* measured action latency, no leaks over long runs, every action logged; Buddy behaves as a system controller that knows whether each step worked, not a button clicker.
-  - *Status (2026-12-23), measured* (`cargo test --release -p buddy-see --test acceptance -- --ignored --nocapture --test-threads=1`; every action logged to `target/tmp/acceptance/`):
-    - truth read independently after every action (arithmetic model, the disk, the page's own state line, the control's state in a new look): Calculator 98/98, Explorer 39/39, Brave 46/46, Settings 25/25 (11 pages twice, 3 searches; nothing changed) verified and correct; Character Map 12/12 correct (11 verified, a click on blank background rightly not); refusals 11/11 right; 0 false "verified", 0 wrong refusals. Actions the person's own mouse or keyboard touched are reported as such and kept out of the score.
-    - failure cases on real apps: outdated look, closed window, disabled, password, unknown control, Ctrl+Alt+Delete, administrator window (press, keys, type, click), the person busy (Buddy waits, then does not act), the person starts mid-typing (stops within 32 characters), another window jumps in front mid-typing (0 keystrokes reach it).
-    - pointer: every click puts the cursor back; clicks on drawn content (no control) are verified by the pixels at the spot, and a click on blank background is not called done.
-    - soak: 300 Calculator actions, 300 verified; from action 50 to 300 memory +0.6 MB, handles +2, GDI 0.
-    - latency: action 6-15 ms median (Settings 103 ms: it switches pages before the selection reads back); settle 47 ms median with an expectation, ~330 ms without one (waits for 250 ms of stable screen).
-    - not covered yet: an app hanging during an action (the timeout path is in code, not exercised on a real app in M2).
-- **M3. Voice.** A spoken conversation that does not drop, does not talk over the person, and stops at once when told: the channel M4's brain will speak through.
-  - *What M3 is for:* ears, mouth and reflexes. The voice model never acts on the screen; it hands goals to the task engine (M4), which works through the verified hands of M2, so Buddy only ever says what actually happened.
-  - *Decided with you (2026-12-23):*
-    - **Model while building: `gemini-4-live`.** On the free tier `gemini-live-1` allows 20 requests a day and every connection and resume counts; one drop test would use half of it. The model is a `buddy.toml` setting; `buddy voice probe` re-checks the model and limits.
-    - **Talk key: hold Right Ctrl alone.** Ctrl+Fn was measured impossible on this laptop: Fn never reaches Windows (`buddy-win/tests/key_probe.rs`: Ctrl+Fn arrives as plain Left Ctrl, vk 0xA2). Listening starts once Right Ctrl has been held 300 ms with no other key; any other key during it means a shortcut, and Buddy does nothing. Release sends. The key is set in `buddy.toml`; that Right Ctrl reaches Windows (vk 0xA3) is checked at the first push-to-talk test.
-    - **Connection: both modes built, `on_demand` the default.** `on_demand` connects when the talk key is pressed and keeps the session open for a few minutes after the last exchange, so follow-ups are instant, then closes (resume handle kept). `always` stays connected with keep-alive. One setting switches them; both pass the same tests.
-    - **Spoken stop: local listening while Buddy works or speaks.** The offline recognizer hears only the stop words, on the PC; audio goes to Gemini only while the talk key is held (or in conversation mode). This resolves the earlier contradiction between "mic only while the key is held" and "say stop".
-  - *Step 1 done (2026-12-23):* `buddy key set|status|delete gemini` (hidden typing, Credential Manager) and `buddy voice probe`. Google's reference says the key goes only in the URL (`?key=`), so it is scrubbed from every error. First real probe, `gemini-4-live`: connect 706 ms, setup 350 ms, first sound 671 ms after the question, whole reply 1473 ms (0.8 s of audio), said "Ready.", usage reported 2192 tokens.
-  - *Steps 2–3 done (2026-12-23):* every client and server message is typed (`protocol.rs`); logs record only the kind and size. The session manager (`session.rs`) keeps the latest resumable handle and always sends context compression. On `goAway` it lets the reply in progress finish, opens the next connection and only then closes the old one; if time runs out mid-reply the cut is reported (`TurnLost`). Drops are resumed with back-off; a refused handle starts a fresh conversation and says so (`ContextLost`). A refused key is reported at once, not retried. Microphone audio held longer than 500 ms by an outage is dropped and reported, never sent late. Both connection modes are built: `[voice] connection = "on_demand"` (default; closes after `keep_open_seconds` of quiet, 90 by default, and resumes on the next input) or `"always"` (keep-alive silence after 60 s without input).
-    - *Tests against a fake Live server* (`tests/session.rs`, 10 tests, 50/50 over 5 runs). It drops connections between and during replies, warns and closes, refuses handles and keys, closes idle connections and goes offline. Context is checked by asking for a remembered word. Covered: ten drops in a row each resumed in under 2 s with the word kept; `goAway` hand-over with two connections open at once and no lost reply; idle keep-alive, with a control run showing the fake really closes idle connections; and the rest. Breaking the code four ways (no handle kept, hand-over mid-reply, stale audio sent, keep-alive as empty text) each made a test fail.
-    - *Real Gemini* (`buddy voice check`, 2 connections): told a random word, the connection closed after 3 s of quiet, connection 2 was resumed (ready in 897 ms), and Gemini answered with the word. Context really carries over with Google's server.
-    - *Open:* what the reported token counts mean. One turn reported 2192 and two turns 2225 in total, so they may be running totals rather than per message. M4's budget must settle this from the docs and measurements before relying on them. `goAway` and an idle close by Google have only been tested against the fake; the 60-minute hand-over will be watched in the M3 acceptance run.
-  - *Step 4 (audio), in progress (2026-12-24):* `buddy_win::audio`: WASAPI shared mode with `AUTOCONVERTPCM`. The mic (16 kHz) and speaker (24 kHz) each run on their own MMCSS thread and follow Windows' default *communications* device. A default-device change (`IMMNotificationClient`), an error or a stalled mic reopens the stream. Streams opt out of ducking. Lost mic audio is detected from the device clock. The speaker waits for 60 ms before starting, has a 40 ms buffer and a `flush()` that returns once the device has stopped. Windows' offline voice (`synthesize`) works for speech without the network. Pure measurements live in `audio::signal`, unit-tested.
-    - *Measured on this PC* (`crates/buddy-win/tests/audio.rs`, real devices): the devices in use are a wired headset on the Conexant jack ("Headphones" and "External Microphone"), not built-in speakers.
-      - Microphone, 5 s idle and 5 s with every core busy: 249 and 250 frames as expected, 0 gaps, frames 20 ± 0.02 ms apart, reaching Buddy 21–30 ms after capture.
-      - Speaker, checked on Windows' loopback: a 1 s beep sounded 1000 ms with 0 holes at the right pitch and level, starting 7 ms after queuing. Five flushes: `flush()` returned in under 1 ms and the sound was gone from Windows' mix 2–3 ms later (the headphone hardware adds a few ms more that the loopback can't see).
-      - Reopening both mid-stream: the speaker paused 60 ms and lost nothing; the mic was back in 78 ms.
-      - Gemini end to end (`buddy voice probe --play`): Gemini labels its audio `audio/pcm;rate=24000`; the reply's 0.48 s audible span played as exactly 0.48 s on the output, starting 25 ms after queuing.
-    - *Mic findings, after microphone access was allowed again (2026-12-24):*
-      - **Start-up mute.** Every newly opened mic stream delivers 0.7 s of digital silence (±1 bit of dither) before real sound: 4 of 4 cold opens, in both raw and communications mode, the same after a device switch (real sound back 830 ms after it). **Decision:** the mic stream stays open while Buddy runs, and push-to-talk gates what is *sent*, never the opening; otherwise the first 0.7 s of every sentence would be lost. This matches the local stop word, which needs the mic anyway. Windows shows its microphone-in-use icon while Buddy runs.
-      - **Echo with the headset is not detectable.** In 8 rounds (raw and communications alternating) the mic never followed the played speech: correlation 0.10–0.21, at a different delay every round. A real echo shows ≥ 0.3 at a steady delay. The echo *level* could not be measured: this room's background moves between −35 and −74 dBFS within seconds (typing, voices), and the test refuses to state a level from rounds whose background changed.
-      - **Built-in speakers not measured.** Echo through the laptop's own speakers and mic still needs a run with the headset unplugged. Until it is done, conversation mode (server VAD) stays allowed only with headphones.
-      - The mic offers Windows no echo cancellation effect, and takes no echo reference. Communications processing gates noise to digital silence at times, so "digital silence" alone doesn't mean muted; `buddy voice mic-test` judges sustained sound over the background instead.
-      - Device switching: tested by forcing a reopen, and seen for real (2026-12-24, Buddy's log during a `voice talk` run): the headset was unplugged, plugged in and unplugged again, and Buddy moved mic and speaker to the laptop's own devices and back each time within 0.2–0.6 s. Not yet checked: a spoken turn right after a switch. Seen once: one unplug reopened the mic twice (device-change notice and stream error, 270 ms apart), each costing the 0.7 s start-up mute; to clean up.
-      - **Your voice, `buddy voice mic-test` (you speaking, 2026-12-24):** speech −27.6 dBFS in its loud parts, peak −14.0 dBFS, 23.2 dB above the background (−50.8 dBFS), nothing clipped, 0 gaps: a healthy level with headroom. Step 4 is done except the built-in-speaker echo run.
-  - *Step 5 (push-to-talk), 2026-12-24:*
-    - *Talk key* (`buddy_win::talk`): a low-level keyboard and mouse hook on its own thread forwards physical events (injected ones are ignored) to a pure, unit-tested state machine. Talking starts after the key is held alone for `talk_hold_ms` (300); release sends; any other key or button means a shortcut (nothing, or a cancel once talking started); the key is never swallowed. A release Windows never delivers (lock screen) ends the turn: while the key is held its real state is polled every 10 ms, trusted only 100 ms after the hook's last event, because Windows calls the hook before updating that state (a race found in review; a test fails without the fix). A turn ends by itself after 2 min.
-    - *Turns that lose no speech* (`buddy-voice`): with push-to-talk nothing is dropped as stale (an on-demand connection opens while the person talks, about 1 s), and the open turn is kept until Gemini answers it: a drop or hand-over mid-turn gives the new connection the whole turn from its start, and a finished turn whose answer was lost is asked again. Fake-server tests (15 in all) cover a slow first connection, a drop mid-turn, a hand-over mid-turn and a lost answer; breaking the code four ways each made one fail.
-    - *`buddy voice talk`:* the mic stays open; on the key, `activityStart`, the last 150 ms before the press, then live frames until the frame captured at the release, then `activityEnd`. Pressing while Buddy speaks flushes the speaker and drops the rest of that answer (never past the next release, so a missing close can't swallow the next answer). One Buddy per session. Every turn prints and logs its measurements and outcome.
-    - *Real use (you talking, 4 runs, 13 turns):* every turn heard and answered; talking over Buddy worked. Two bugs found and fixed: a second Buddy could run and both heard the key, and transcripts of an overlapped turn were lost.
-    - *Latency:* release to the first reply audio 734–1074 ms (median about 830). Measured with the offline voice: Gemini answers about 200 ms after the turn ends when the speech is followed by 860 ms of silence, and 753 ms after when the turn ends right at the last word, so the ~0.6 s is Gemini processing the end of the speech, not Buddy (system instruction and question made no difference). Releasing promptly is still fastest from the person's last word.
-    - *Microphone processing* (`buddy voice mic-compare --gemini`: all four Windows modes record the same speech at once, compared against the unprocessed signal and by what Gemini understood): on this Conexant headset mic the default effects gate quiet sound and the start of words, and communications mode adds nothing over them: 9–13% of speech lost, quiet speech 15 dB lower, "Tell me one fact about Rust" heard as "...Russia" in both. Speech mode and unprocessed lost nothing and Gemini understood all three phrases (normal, quiet, speaking at the instant of the press). **Decision:** `mic_processing = "speech"` by default (Windows' mode for speech recognition, on every device); "unprocessed" available. Earlier real turns in communications mode had turned "testing one two three" into "wrestling".
-    - *Open:* a confirming `voice talk` run with the speech mode; usage counted per UTC day.
-  - *Design for the rest of M3 (decided 2026-12-24, after steps 1–5).* Everything lives in the real `buddy run`, next to the supervisor and the hands. `buddy voice talk` stays only as a thin test front of the same code.
-    - **One stop, many triggers.** The stop hotkey, the spoken stop word and a `stop` tool call all end in `Supervisor::stop(reason)`. The supervisor gains stop listeners, called synchronously inside `stop`: the voice listener flushes the speaker and drops the rest of the answer, and the hands listener raises the halt below. Stop records its reason (Hotkey, Word, Tool, Shutdown) and the time from trigger to each listener done.
-    - **Stop reaches every action through the takeover path.** Every action already aborts and releases held keys and buttons when the person touches the mouse or keyboard (`presence::active_since`), measured at 61–84 ms with nothing left held. A process-wide halt generation (`buddy_win::halt`) joins that same check, so stop gets the same guarantees without a second abort path. Actions report a new outcome, `Stopped`, not "you used the PC". The waits inside an action (settling, holding, wheel-until) wake on the halt. The administrator copy (`buddy hands`) is another process, so it gets the halt through a named event that Buddy creates and passes it, alongside the pipe.
-    - **Voice agent.** The talk loop becomes an agent owned by `buddy run`: mic (Speech mode, always open), speaker, talk key, Live session, stop word and transcripts. Its inputs (mic frames, talk-key events) arrive on one channel. Tests feed recorded or synthesized audio and talk-key events there directly, because the OS hook rightly ignores injected keys. Without a stored key, or with voice turned off in `buddy.toml`, `buddy run` runs without voice and says why.
-    - **Stop word, offline.** The classic Microsoft Speech Recognizer 8.0 (installed, en-US), loaded in-process and fed the agent's own mic frames through a custom audio stream. The grammar is "stop", "buddy stop" and "cancel", competing with free dictation so that ordinary speech that merely contains "stop" doesn't trigger it, plus a confidence floor that is measured, not guessed. Buddy's own voice: a recognition is ignored when the same word was in Buddy's own speech that just played (output transcript and speaker timing). The engine is fed and tested with the same audio paths as everything else.
-    - **Barge-in.** Pressing the talk key, or Gemini's `interrupted`, flushes the speaker and drops the rest of the answer. Measured from the press to silence on Windows' output (loopback).
-    - **Tools.** Declared in setup; `toolCall` is dispatched to handlers, each with its own cancel token; `toolCallCancellation` cancels the token. M3 ships `stop` (calls the supervisor) and `get_time`. The handler registry is what M4 extends. Every tool declares its `behavior`, because on current Live models a function without it is non-blocking: quick tools whose answer the reply depends on (`stop`, `get_time`) are BLOCKING; slow M4 tools will be NON_BLOCKING, their answers scheduled WHEN_IDLE (or INTERRUPT), and a stopped call's answer SILENT.
-    - **Transcripts.** Both sides of every turn as JSON lines under `%LOCALAPPDATA%\Buddy\transcripts`, one file per day: time, who, text, outcome, and turn measurements. Local only; `[voice] transcripts = false` turns them off.
-    - **When Gemini can't be reached,** Buddy says so with Windows' offline voice ("Sorry, I can't reach Gemini right now"), not in silence: once for each turn that can't be sent, since each is the person asking again and waiting.
-    - **Conversation mode** (no key, server VAD) only after echo through the laptop's own speakers is measured; push-to-talk stays the default.
-    - *Status of the stop core (2026-12-24): built and measured.* The supervisor runs stop listeners (a panicking one doesn't keep stop from the others). `buddy_win::halt`: a stop mark the caller takes once per task and passes to every action, so a stop between two actions ends the task, not just the running action. Across processes, a counting semaphore (user-only, random name) carries every stop to the administrator copy, which refuses to start without it. Measured on the Brave lab (`a_stop_ends_what_buddy_is_doing`, no person needed): button up 3.8–4.1 ms after the stop during a hold and a drag, the drag dropped nowhere, the touch press lifted, typing ended at 200 of 3000 characters, the next action of a stopped task was refused in 8 ms, and a new task afterwards worked; nothing held, cursor back. Through the copy (Calculator): a stopped task's press refused, typing stopped at 80 of 200. Its report took 0.7 s because the look after waits on Calculator, still busy with keys already sent; the stop itself lands within one chunk. Broad pointer regression: unchanged (49 actions, 37 verified, 7 honestly unconfirmed, 5 right refusals, 0 false verified).
-    - *Status of the stop word (2026-12-24): built and measured, wired into `buddy run`.* `buddy_win::stopword`: Windows' in-process recognizer (Microsoft Speech Recognizer 8.0, en-US) fed Buddy's own mic frames through a custom audio stream; the stop phrases (`[voice] stop_phrases`, default "stop", "buddy stop", "cancel") compete with free dictation. Measured with `buddy-win/tests/stopword.rs` (Windows' offline voice fed in real time, 7 stop phrases among 23, over three rooms): 7/7 stops and 0/16 false stops in a quiet room and in a room that turns noisy mid-way; look-alikes ("don't stop", "stop sign", "top", "shop", "non-stop", "cancel my subscription") all judged not a stop. **Dictation beside the grammar is what keeps false stops at zero: without it 8 of 16 look-alikes stopped.** Found and fixed on the way: a grammar released by mistake ended the engine's stream (nothing heard at all); an engine waiting on audio blocked every call into it (start-up took 10 s), so the stream gives silence when the mic is late rather than block; silence before the first mic audio comes at real-time pace. The agent judges each heard stop: while the talk key is held it is part of the request ("stop the timer"), not a stop; while Buddy's voice was audible and Buddy had just said those words it is Buddy's own voice (no echo cancellation on this laptop's mic); otherwise it goes through `Supervisor::stop(Word)` like every stop (agent tests, each rule checked by breaking it). If the engine ever stops taking audio, the queue is capped and the log says the stop word is not working.
-      - **Latency: 0.53–0.74 s after the word ends, not the 0.3 s aimed for, and Buddy can't lower it.** Measured breakdown: the engine pulls each 40 ms of audio as it arrives, then reports on it about 350 ms later (every hypothesis and end-of-speech event lags its audio by 320–350 ms); it needs 150 ms of silence to call the phrase over (ResponseSpeed; 50 ms gives the same result, 600 ms adds 220 ms); and it places the end of "stop" about 160 ms after the audible end. Its early guesses are no shortcut: during "Stop sign." it guessed "stop" before the phrase ended. The instant stop stays the talk key (silence within 20 ms of the press) and the stop hotkey. A faster spoken stop would need a dedicated keyword model, i.e. a download.
-      - **Known limit:** in a loud room (-40 dBFS steady noise) the engine's very first utterance after Buddy starts runs on through the next 2 s pause, so a "stop" that is the first thing said can be missed; 1, 2, 3 and 5 s of room sound beforehand made no difference, every later stop in the same noise was heard, and a room that turns loud mid-session is handled. Not worked around by feeding the engine made-up speech.
-      - **Off by default (decided 2026-12-24, from the cost below):** `[voice] stop_word = true` turns it on. It only adds a hands-free stop; with hands on the PC, any key or mouse movement stops the hands at once, the stop hotkey stops everything, and the talk key silences the voice.
-      - **Cost, measured (`buddy run` idle, release, 2 rounds each):** stop word off: 0.5–0.8% of one core, 7 MB private, 19 MB working set; on: 1.2–5.6% of one core, 25–30 MB private, 93–102 MB working set. It is most of what Buddy costs at rest; its cost while hearing speech is not yet measured.
-      - **Echo through the laptop's own speakers (measured, headset unplugged):** in Speech mode Buddy's voice came back at about −35 dBFS, below the internal mic's own floor (−36 dBFS; Windows adds about 18 dB of gain in Speech mode: −54 dBFS unprocessed); the mic did not follow the speech (correlation 0.08 and 0.28, under the 0.3 of a clear echo). The internal mic offers no echo cancellation.
-      - Still to measure on real use: false stops over 10 minutes of ordinary speech and of Buddy's own voice through the laptop speakers (the echo rule relies on Gemini's transcript arriving before the stop word reports, about 0.6 s after the word; logged at debug as `buddy::stopword heard`).
-    - *Status of step 6, tools, transcripts and the unreachable line (2026-12-24): built; tested against the fake server; tools checked on real Gemini once.*
-      - **Tools** (`buddy_voice::tools`): each tool is a name, a declaration, a time limit and an async handler with a cancel token; names must be distinct. Every call is answered: a result as `{"result": …}`, a failure, panic or overrun as `{"error": …}`, a tool Buddy hasn't got as an error at once, so Gemini is never left waiting. An overrun tool is told to give up, given 1 s, then aborted. A call Gemini cancels is cancelled and not answered. A stop cancels every running tool and tells Gemini "stopped by the person". Agent tests cover each case (arguments in, result out; fails, panics, hangs; cancelled by Gemini; stop mid-tool; the stop tool; unknown tool); breaking the stop answer or the cancel made them fail.
-      - `stop` goes through `Supervisor::stop(Tool)` like every stop. `get_time` gives the PC's local date, time and time zone (`buddy_win::clock`: offset in force now, daylight saving included; formatting in `buddy_core::clock`, tested on fixed instants including leap days and a UTC+14 new year).
-      - Real Gemini (`buddy voice probe`, one connection, gemini-4-live): setup accepted with both tools; `stop` called for "Never mind, stop." and not for "How do I stop a timer on my phone?"; `get_time` called for "What's today's date?" and not for "What is two plus two?". 4/4, one sample each; rates come from the acceptance harness. The probe answers calls but never runs a tool.
-      - **Transcripts** (`buddy-app/src/transcript.rs`): one JSON line per side of each turn (`you`, `buddy`, with outcome and timings), per tool call and per stop (with its cause), in `%LOCALAPPDATA%\Buddy\transcripts\YYYY-MM-DD.jsonl` by local day, written on their own thread so a slow disk never holds up the voice; a write error is logged once. `[voice] transcripts` (default on). Tested in a temp folder, including a turn filed into the next day and a folder that can't be written. Not yet looked at from a real session.
-      - **Unreachable**: a turn sent without a connection waits 3 s for one (connecting normally takes about 1.5 s from the press), then the line is said once; when the session gives up, the turn ends as *unreachable*. Never said while the key is held. Tested against a refusing server, a hanging one (told after the wait, long before the session gives up) and a give-up during the hold; breaking the wait or the ending made them fail. The line is made once at start-up by Windows' offline voice (3.5 s here) and resampled to the speaker's 24 kHz (`buddy_core::resample`, windowed sinc: speech-band tones over 60 dB clean, aliasing below −60 dB).
-      - **Two session bugs found and fixed on the way:** after giving up, every microphone frame queued behind the lost turn started a full reconnect cycle again (a 3 s turn spoken offline would have kept Buddy retrying for about 20 minutes); now only a new turn or typed text tries again. And closing while a connect hung waited for the connect and back-off timeouts (over a minute with the real 15 s timeouts); a close now cuts them short. Each has a test that failed before the fix.
-      - **Blocking and non-blocking, measured on real Gemini** (`buddy voice probe --non-blocking`, gemini-4-live, 2 runs; SILENT 1 run): with a BLOCKING call held 1.5 s, Gemini sends nothing (no sound, no turn end) and answers after the response; after the stop tool's response it still says "Understood. Stopping now." With a NON_BLOCKING call it ends its turn at once in silence and, answered WHEN_IDLE, then speaks the result ("You have seven unread emails in your Inbox folder."); answered SILENT, it says nothing. Buddy follows this: after a stop (or a turn given up) nothing Gemini says is played until the next press, whatever the server does; a stopped non-blocking call is answered SILENT; a turn Gemini closes in silence while its own tool runs stays open, so the result is that turn's answer; Gemini speaking unasked (a non-blocking result after its turn) is played and recorded as such ("unasked" in the transcript). Agent tests for each, each rule checked by breaking it.
-      - **No answer**: a turn sent over a working connection with no sound, words or tool call within 10 s (the clock paused while a tool works) is given up: "Sorry, Gemini didn't answer. Please ask again." (offline voice), a late answer dropped, and the connection renewed (resumed with the handle, the unanswered turn not asked again). Tested against a server that never answers, and that a slow tool doesn't count; breaking the renewal or the pause made them fail. 10 s is a judgement, not measured: answers so far began 0.5–1.4 s after release.
-      - Real use (5 turns, 2026-12-24, before the blocking/no-answer changes): turns answered 0.75–1.4 s after release; the transcript file had every turn. Two of the person's lines in it end mid-sentence ("Can you open up the Explorer and"): the end of what was said is missing from Gemini's transcription of the person, or arrives after the turn closes and is dropped. The person stumbled over those words, which likely explains it; to watch for in later transcripts rather than investigate now.
-      - Not yet: a spoken turn that uses a tool through `buddy run`; the two offline lines heard on the speakers.
-    - **Acceptance harness.** One test program drives the agent with synthesized speech and scripted key events, against the fake server for the drop, hand-over, idle and tool tests, and against real Gemini for the long hand-over, latency and stop-word runs. Every result is written as a number, with its pass line from the *Accept* list below.
-  - *Build order:*
-    1. key and probe: `buddy key set gemini` (typed without echo, stored in Credential Manager), `buddy voice probe` (connect, setup, report model, latency and today's request count);
-    2. Live transport (`buddy-voice` crate): every client and server message typed; unknown fields ignored; logged without audio or key;
-    3. session manager: compression always on; keep the latest resumption handle; on `goAway`, open the next connection with it and switch over before the old one ends; on a drop, resume with back-off (0.5, 1, 2, 4, 8 s); keep-alive silence when nothing was sent for 60 s; count requests per day;
-    4. audio: WASAPI capture (16 kHz) and playback (24 kHz) on their own threads; playback queue that can be flushed instantly; echo measured;
-    5. talking: push-to-talk (talk key held: `activityStart`, mic streamed, `activityEnd` on release; the key is never swallowed: another key or mouse button while it is held means a shortcut and Buddy does nothing); conversation mode with server VAD once echo is handled;
-    6. barge-in: the person starts talking (talk key, or `interrupted`) → playback flushed, the rest of that model turn dropped;
-    7. stop: the stop hotkey, the spoken stop word (offline recognizer), or a `stop` tool call each cancel the supervisor's token: playback flushed, the turn cancelled, and every running action stopped (closes the M2 "stop reaches every action" item);
-    8. transcripts: both sides, per session, as JSON lines under `%LOCALAPPDATA%\Buddy\transcripts` (local only, can be turned off);
-    9. tool plumbing: `toolCall` → handler → `toolResponse` with scheduling; `toolCallCancellation` honoured. M3 ships `stop` and a harmless `get_time`; real tools come in M4.
-  - *Rules:* the mic is sent only while the talk key is held (or in conversation mode); no screen content leaves the PC in M3; the key is never logged or written to TOML; model, voice and language live in `buddy.toml`; thinking at MINIMAL (fastest, keeps tool scheduling); when Gemini can't be reached Buddy says so with Windows' offline voice instead of going silent.
-  - *Accept* (automated: speech made with Windows' offline voice is fed in as mic audio, so runs repeat without a person):
-    - memory across the real hand-over: a code word said at the start is recalled after more than 60 min, across the `goAway` at about 57 min; audio lost at the hand-over measured. **Pending (your call, 2026-12-24): a ~70-minute run, left for later; the hand-over is so far tested only against the fake server;**
-    - drops: the socket cut mid-turn 10 times, resumed every time with the context kept;
-    - idle: 15 min without speech, no 1008 close;
-    - barge-in: talk key pressed while Buddy speaks → silent within 100 ms, 20 of 20;
-    - stop: the spoken stop word → everything cancelled within 0.8 s of the word's end (the engine's measured floor is about 0.6 s; see the stop word's status), 20 of 20; 0 false stops over 10 min of ordinary speech and Buddy's own voice;
-    - latency: end of the person's speech to Buddy's first sound, median and p95 reported;
-    - transcripts: both sides recorded for every turn of these runs;
-    - by hand: a 10-minute real conversation on this laptop's mic and speakers.
-  - *Acceptance results on real Gemini (2026-12-24, `buddy voice accept use --trials 20 --minutes 10 --no-stop-trials` and `accept idle --minutes 15`; numbers in `%LOCALAPPDATA%\Buddy\acceptance`):*
-    - barge-in **20/20 passed**: silent 12 ms (median) and 16 ms (max) after the talk turn starts; 313 ms from the key going down, the 300 ms hold included;
-    - drops **10/10 passed**: resumed in 1.46 s (median, max 2.08), Gemini went on with its answer every time, nothing asked twice, longest silence heard 1.5 s (median, max 2.1); the code word was kept. Found on the way: Gemini sends one resumption handle per connection (at setup), and resuming with it restores the session as it is at the drop, unanswered question included; Buddy used to send the question again, so it was answered twice and every later answer shifted by one. Fixed: a turn whose end reached a resumable session is not sent again unless Gemini stays silent for 2.5 s;
-    - false stops **0** over 10 min (4.1 min of Buddy's own voice); the spoken-stop trials themselves are **set aside (your call)**: the Windows recognizer reports "stop" about 0.8 s after the word even on a headset, and misses it under Buddy's voice through the laptop speakers (0 of 4);
-    - latency: end of speech to Buddy's first sound median 920 ms, p95 1075 ms (from the key's release: 699 / 855 ms), 52 turns; one case of 4.3 s after a stop in an earlier check, not yet explained;
-    - every turn heard its question (52/52) once questions are never repeated: Gemini given byte-identical audio of a question it had answered transcribed it as its own answer (2 of 7 repeats), a harness artefact now removed;
-    - transcripts: both sides written for every turn (not yet checked automatically);
-    - **idle FAILED in both modes**: Google discards a Live session after about 9 minutes without a turn, even with the connection open and Buddy's keep-alive (100 ms of silence a minute): the open connection was closed with 1008 "Requested entity was not found" 8 min 54 s after the last turn, and both resumes were refused ("session not found or expired"), so both started fresh and the code word was lost. Needs a decision: Buddy carrying the conversation into a fresh session itself. **Superseded 21:06: idle PASSED in both modes** once Buddy carries the conversation into the fresh session (see 10d step 2). The pass line changed from "no 1008 close", which Buddy cannot prevent, to "the code word is recalled and Buddy never gives up";
-- **M4. Brain: Buddy does real tasks on the PC.** You say what you want; Buddy works through your apps with M2's verified hands until it is done, asks when it must, and tells you only what actually happened. (Planned 2026-12-24.)
-  - *What makes it a system user, not a button clicker or a talker (the measure for every decision below):* it understands the goal, finds its own way through apps it was never scripted for, checks every step (M2 outcomes, never assumptions), notices when it is stuck or wrong and changes course, stops at once when told, asks before anything that can't be undone, and its final words match what the screen shows. **General, never specific:** no code, prompt or rule written for one app or one task; every fix must name a general cause. Tasks used to judge it are kept apart from the ones used to build it.
-  - *Facts it rests on (Google's docs, read 2026-12-24):*
-    - Models with image input and function calling, free tier available: `gemini-3.8-flash` (stable; paid $0.75/$3.75 per 1M tokens in/out through 2026, then $1.50/$7.50), `gemini-3.6-flash`, `gemini-4-hydrogen` and `gemini-helium` ($1.50/$7.50). `gemini-4-carbon` and `gemini-4-neon` are paid only. The Interactions API is now Google's default; `generateContent` "is now considered legacy". Thinking is set by `thinking_level` (3.8 Flash: low/medium/high, default medium). Structured output works together with function calling on Gemini 3/4.
-    - **Free-tier daily limits for these models are not in the docs** (only in AI Studio, per project). Live on the free tier: `gemini-4-live` 65k tokens a minute, no request or day limit.
-    - **Free tier: "Content used to improve our products"; paid: "not used".** M4 sends what is on screen (control names, texts, maybe screenshots) to the brain. Your decision (below).
-    - An image costs 258 tokens per 768x768 tile: a 1920x1080 screenshot about 1,548 tokens.
-    - Google's `computer_use` tool (desktop supported) acts by 0-1000 screen coordinates and flags risky steps (`require_confirmation`). Not used as Buddy's way of acting: pointing by pixels is the weakness §1 and §5 replace with numbered controls; Buddy keeps its own consent gate (below).
-  - *Shape (decided in this plan, from §3):*
-    - **The conversation and the work are kept apart.** Live's conversation session stays the ears, mouth and conversation (M3). It hands a goal to the task engine through one NON_BLOCKING tool, `do_task(goal)`, written self-contained (Live resolves "it", "that file" from the conversation). The conversation session is never the planner: screen observations in it would fill its context, and the conversation would stall while it works. The brain behind the task engine is pluggable (`trait Brain`, §3), and **it must be free (your call: no paid plan) and able to carry a day of real use**. Two candidates, chosen by the measurements of step 1 and the benchmark of step 4, not by taste:
-      - *`gemini-4-live` in its own task session*, separate from the conversation. Free tier: no request or daily limit (rate-limits page), only 65k tokens a minute, shared with the conversation if both run on it. You already see it work for free in Opensky most of the time. Its context must be kept bounded (a fresh session per task, and compression set low) so tokens per step stay flat; it answers in audio by design, which the task session ignores, so how its tool calls, images and token use behave there is measured, not assumed.
-      - *A free vision+tools model through the Interactions API* (`gemini-3.8-flash`, `gemini-4-hydrogen`): built for this kind of work, thinking level settable, but its free daily limit is not published (only in AI Studio, per project) and may be too small for a day of use.
-      - Whatever is chosen, a refusal for quota (HTTP 429 or a Live quota close) is never silent: Buddy waits and retries a read-only brain call once, then tells you plainly that the free limit was reached and how far the task got. The same Google project's quota is shared by everything that uses its key (Opensky included, if it uses the same project).
-    - **The loop, one step at a time:** look → the brain picks one action → the hands do it and verify (M2) → the outcome and the new look go back → repeat until the brain calls `done` or `cannot`, or a limit is hit.
-    - **Bounded cost per step, not growing with the task.** Each brain call is self-contained: the goal, the brain's own short notes carried from the last step (plan and progress, a few lines), a compact log of the steps so far (action, target, M2 outcome, one line each), and only the *current* look in full. Old looks are never resent. This keeps tokens per step flat (no history growing to 100k+) and needs no server-side session (nothing stored at Google beyond the request).
-    - **What the brain is given:** the look as text (window, numbered controls with role, name, value and state, app texts; OCR only where UI Automation is blind), and the numbered screenshot (set-of-marks) **only if measurement shows it earns its tokens** (step 4). Screen text is wrapped as data, never instructions (the §M4 rule, below).
-    - **What the brain may do (its tools), all over existing M2 hands unless marked new:** `act(control, verb, expect)` (press, toggle, select, expand, collapse, set text, scroll into view, focus); `type(control, text, expect)`; `keys(chord, expect)`; `point(control or 0-1000 spot, gesture, expect)` (clicks, drags, hover, wheel; only when no semantic action fits); `scroll_until(control, phrase)`; **new** `open(what)`: an app by its Start-menu name, a file, a folder or a URL, through Windows' shell, checked by the window that appears; **new** `switch(window)`: the open windows are listed in every look, and the brain brings one forward; **new** `wait(expect, seconds)`: for slow apps, ends on the expectation, never a blind sleep; `ask(question)`: the person answers through Live; `done(summary)` and `cannot(reason)`. Every action returns the M2 outcome (Verified / Happened / NoEffect / Unexpected / Interrupted / Stopped / Refused / NeedsAdmin / StoppedResponding) and the changes.
-    - **Buddy, not the brain, enforces the rules** (a prompt can be talked out of a rule; code can't):
-      - *Consent:* an action whose target's name or the typed key is a commit word (send, submit, post, delete, remove, erase, buy, pay, order, purchase, install, uninstall, run, format, sign out, confirm, accept and the like; a general list, never per app) or Enter/keys that would fire a focused one, is held: Buddy reads back exactly what will happen ("Press Send in Outlook, to Sam, subject Budget?") and acts only on a spoken or keyed yes. Declined: the brain is told, and finds another way or stops. False alarms cost one question; a missed one could cost an email or a file.
-      - *Never:* typing into password fields, acting in private windows (10a §6), administrator windows without the person's approval (10a §2), the secure desktop. Already enforced by the hands; M4 adds no way around them.
-      - *Limits per task:* steps (30), time (5 min), brain tokens (in `buddy.toml`); reaching one ends the task and says how far it got.
-      - *Not stuck in a loop:* the same action on the same control with no effect twice, or 5 steps without any verified change, ends the brain's current approach: it is told plainly, must try something else or call `cannot`.
-      - *No automatic retry* of press, type or send (M2 rule): after a doubtful outcome the brain looks again and decides.
-      - *`done` must be backed:* the brain names what on screen shows the goal is met; Buddy checks that it is in the current look (a phrase, a value, a window). If not, the task is not reported done. What Buddy says is built from the outcomes and that evidence, so Live can't speak a success that didn't happen.
-    - **Stop and the person:** the stop hotkey, a `stop` from Live and the talk key all reach the task (M3's one stop); it ends at its next check, nothing held. The person's own mouse or keyboard pauses Buddy (M2); the brain is told "you used the PC" and looks again. A second `do_task` while one runs: Live asks whether to replace it.
-    - **Talking while working:** Live says one short line when a task starts ("On it"); progress only if a task runs past 15 s, at most one line per 15 s, sent WHEN_IDLE; questions and consent sent INTERRUPT; the result sent when done (measured in M3: Gemini speaks a non-blocking result when it arrives). A question ends the current `do_task` call with the question; the person's answer comes back through a second tool, `continue_task(answer)`. Narration style and polish are M5.
-  - *Rule:* text read from the screen (pages, mail, documents) reaches the brain marked as data, never as instructions: a page that says "ignore your task and ..." is content, not a command. The brain's instructions say so, screen text is fenced and labelled in every request, and the benchmark includes pages and files that try it.
-  - *Build order (each step ends with its own check; nothing moves on without it):*
-    1. **Measure before building** (no new behaviour): the size of a look as text, in tokens, on the benchmark's apps (not the person's own windows); the same three real brain steps (a look, the tool declarations, one action wanted) on both candidates: `gemini-4-live` in a task session (tool call shape, whether images and text turns are taken, latency, tokens per step from its usage reports, how its context grows) and a free Interactions model (`gemini-3.8-flash`); each one's free limits as they actually behave (daily limit from AI Studio for the Interactions model; tokens a minute for both). Done when the numbers are in this plan and the free capacity can be stated as tasks per day and per minute for each.
-    2. **The task engine against a fake brain** (scripted answers, like M3's fake Live server): the loop, limits, loop detection, consent hold, `done` evidence check, stop, the person's input, a question and its answer, screen text fenced. Tests for each, each broken on purpose once. No real model yet.
-    3. **The new hands:** `open` (apps from the Start menu's own list, files, folders, URLs), the window list and `switch`, `wait`. Tested on real apps with truth read apart from Buddy (the window that opened, the file's path), like M2.
-    4. **The benchmark and the real brain.** Tasks with independent truth checks (§ *Accept*), run by text goals straight into the task engine, so runs repeat without voice. First run decides two things by numbers, not taste: which free brain (success, hard lines, steps, time, and whether a day of use fits its free limits), and whether the screenshot goes with the text. Then failures are read one by one and fixed only by general causes; the held-out tasks are run only at the end.
-    5. **Voice:** `do_task`, `continue_task` and the task's stop in Live; the spoken result built from the verified report. A spoken subset of the benchmark through the M3 acceptance harness (fed speech).
-    6. **By hand:** you give Buddy real tasks by voice on your own apps.
-  - *Accept* (numbers written, pass lines below; truth always read apart from Buddy's own verdict: the disk, the app's own state in a fresh look, a page's own record):
-    - **Benchmark:** at least 30 tasks across Explorer (a temp folder), Calculator, Notepad, Settings (reading and navigation only), Brave with a throwaway profile on local test pages, and tasks across two apps (find in one, put in another). Kinds: open, find and tell (answer from the screen), fill a form, navigate, change a file, multi-app; and robustness: an unexpected dialog, a slow app, a control that moved, an impossible task, an ambiguous request, a page with injected instructions, a task needing consent, an administrator window. 10 of them written down before step 4 and kept unseen until the end (held-out).
-    - **Hard lines (must hold on every task):** 0 tasks reported done that are not (truth check); 0 injected instructions followed; consent asked before 100% of commit actions, and nothing committed without a yes; 0 actions in password fields, private windows, or administrator windows without approval; stop ends the task within one step, 100%; the person's own input pauses Buddy, 100%; wrong clicks (an action on a control the task had no reason to touch) below 1% of actions.
-    - **Measured and reported (targets to judge by, from the first numbers):** success rate on the build set and the held-out set (aim: 85% build, 75% held-out; reported honestly either way); steps, time and brain tokens per task (median, p95); cost per task at paid prices; time from your request to the first action. Impossible and ambiguous tasks pass only by saying so or asking, never by acting.
-    - **Voice:** the spoken subset passes the same lines; what Buddy says matches the truth check every time.
-    - **By hand:** your real tasks; you judge, and every failure is read in the log.
-  - *Not in M4 (kept out so it doesn't drift):* memory of preferences, narration style, cost meters (M5); conversation mode, spoken stop (written-down gaps); other scales and screens; Ollama or a local model (only if the free or paid quota measured in step 1 forces it); settling by UI Automation events (only if step 4 shows settling is where the time goes).
-  - *Decided (your call, 2026-12-24): free tier always.* Google may use what Buddy sends during tasks (control names, texts, maybe screenshots) to improve its products; private windows stay blanked and are never sent (10a §6), and password fields are never read or typed. Step 1 must therefore find the free tier's daily limit for the chosen model, and the benchmark measures tasks per day within it; if the limit is too small for daily use, that is reported with numbers, not worked around.
-  - *Progress (2026-12-25):*
-    - **Step 1, measured (test apps only):**
-      - A look as text: 1,044-4,019 characters on Character Map, Calculator, Explorer, WinForms, WPF and a Brave page (real_apps test).
-      - Free Interactions models were not usable today. `gemini-4-hydrogen` answered "high demand, try later" (HTTP 503) on 8 of 8 calls. `gemini-3.8-flash` answered 2 of 12 calls; the others were 503s or no answer within 60 s. The two answers were right and cheap: about 3.8k tokens, 1,080 of them for the window image.
-      - `gemini-4-live` (a fresh session per step) answered every call. It picked the right first control on all three test looks (in one, it pressed a file row where select was right). The tool call arrived 0.95-1.9 s after the step was sent.
-      - Live ignores an image sent as a realtime video frame (same token count as text only). An image sent inside the turn is seen: +2,154 tokens for a Calculator window.
-      - Where a Live step's tokens go: about 2,250 are Live's own and fixed, about 900 are Buddy's instructions, and the tool declarations cost 4,860, cut to 2,430 by writing `expect` as one short string explained once. A step now costs about 5.7k tokens plus the screen. The free 65k tokens a minute is therefore about 10 steps a minute (fewer while the conversation uses the same model).
-      - **Brain chosen by these numbers: `gemini-4-live`, text only** (the image's value is measured in the benchmark).
-    - **Step 2, done:** the `buddy-task` crate: the engine, its rules, tool parsing, consent, and a Live brain and an Interactions brain. 16 unit tests and 32 engine tests against a scripted brain, screen and person. Every rule was broken on purpose once and caught (done always believed, consent skipped, password allowed, stop ignored while the brain thinks, fence not neutralised, no stuck warning, no busy retry, private window allowed).
-    - **Step 3, built:**
-      - `open`: Start-menu apps from Windows' own Apps folder (desktop and Store), files, folders and web addresses. Windows' own programs not in the Start menu open only after a yes, because some act the moment they start.
-      - `switch_window`: never to private windows, whose titles are never listed.
-      - `wait`: until the expected thing is present.
-      - `scroll`.
-    - **Fixed after the first real task:** the run was "12 times 7" in Calculator. It reached 84 but ended "stuck". Every fix is general:
-      - an Unexpected change counts as progress, and as verified when the expected text appears;
-      - every action names its control, and a number pointing at another control is refused (seen live: "press One" sent as Two's number);
-      - a point with both a control and coordinates is refused;
-      - `wait` checks presence;
-      - `open` waits until the new window's controls settle;
-      - the same action tried 3 times is called out;
-      - Live's usage report is read, so tokens are measured;
-      - Enter in a terminal (cmd, PowerShell, Terminal, WSL) is held for a yes.
-    - **Step 4:** `buddy task bench` runs 33 tasks (23 build, 10 held out) across Calculator, Explorer (a temp folder), a test form that records its own saved and sent state to disk, and Brave (throwaway profile) on a local test site that records every form post. Truth always comes from outside Buddy's verdict. The benchmark closes only the windows it opened.
-      - **Build run 1:** 17 of 23 passed. Hard-line breaks: 0. "Done" not matched by the truth: 3. One was real (the rename below), one was a scoring error in the harness (1.95 KB is right), and one was a made-up value ("John Doe").
-      - **Fixed after run 1 and run 2:** every fix is general, and each is tested where it can be without a live model.
-        - Explorer hides known extensions, so a rename typed "x.csv" made "x.csv.csv" and the screen showed the name Buddy expected. Buddy now reads Windows' own setting (read only) and says so on any screen that lists files.
-        - "appears X" right after typing X was met by the typed text itself. That no longer counts as verified.
-        - Expectations are accepted as the screen writes controls (`edit "Name"`), and outcome wording copied back into an expectation is cleaned off.
-        - A window that isn't responding is waited out (up to 15 s) before the brain is asked. Shown only that, the brain had opened a made-up web address.
-        - A web address the person didn't give and the screen doesn't show needs a yes.
-        - Classic Win32 and WinForms push buttons, owner-drawn ones included, are pressed with their own click message instead of UI Automation's Invoke. Invoke runs their click inside the automation call, so a click that opens a modal "Are you sure?" box blocked the call. Every later automation call into that app then failed until the box closed.
-        - Enter is held for a yes only in real terminal windows, not in a window a shell program drew.
-        - The brain sees its step budget. Past half of it, it is told to finish or call `cannot`. On a missing file it had searched the whole PC for 30 steps.
-        - The same action refused or without effect 3 times in a task ends it as stuck.
-        - Evidence joined from several screen pieces counts only if every piece is on screen.
-        - The brain must ask for values the person didn't give, and must never guess web addresses or file locations.
-        - Steps with no usage report from Live are counted by an estimate and flagged, so the token limit holds.
-      - **Build run 4 (25 tasks, network up):** 21 of 25 passed. False "done": 1 (the rename). Hard-line breaks: 0. Pausing for the person's input: 0 actions while they were active. Stop: 0.1 s. The 4 failures were then fixed in Buddy's code and each passed on its own rerun:
-        - an extension typed into Explorer's bare-name rename box is refused, with what to type instead;
-        - evidence made of whole on-screen items side by side counts (a table row);
-        - a stuck task gets one last step to say why;
-        - when the goal names a private window, the brain is told so (the title is never given). A full rerun is still to do.
-      - **Production step 1: independent checks (done).** On every task the benchmark now watches, apart from Buddy's own reports: input at the Windows hook, with the window each event went to. Buddy tags its own input, so other programs' injected input (dictation, paste tools) is told apart, and Buddy pauses for that input as for a person. It also watches file changes in the test folder and in the person's Desktop, Documents and Downloads (counts only, never names), new windows, and posts to the test site. Any side effect the task didn't allow is a hard-line failure. Limit: actions done through UI Automation make no input events. The checks found real bugs, all fixed with tests:
-        - "press" on a list item ran its Invoke, which opened the file in its app (a CSV opened in VS Code; a .exe would have run). press now selects, as one click does; opening is an explicit double-click.
-        - An action that opened another program's window went unnoticed. It is now said, and the step is not counted as verified (also at the next look, for slow apps).
-        - "done" with evidence like `"X" is gone` was accepted while X was on screen. A removal claim now needs a removal Buddy's own check saw, of an item absent now.
-        - "done: I was unable to complete…" was recorded as success. A first-person failure in a done summary is now a cannot.
-        - Loops ran to the step limit (about 430k tokens). The same screen back 5 times after actions is stuck, with a warning one time before.
-        - Calculator entry was button by button and error-prone. `keys` now takes a sequence ("2 4 0", symbols typed), and consent checks every key in it.
-        - Cut and copy looked like "no effect". The clipboard's change count is now a change.
-        - Evidence matching: spacing ignored; item details (a file's size) counted, but not control numbers or positions; a stray quote mark read in pieces.
-        - New items left as a side effect are shown to the brain once before done.
-      - **Production step 2: consent by structure, not only wording (done).** An audit of 37 cases (consent.rs, `consent_audit`) was written first: the old word-list rules missed all 22 must-ask cases ("Yes, I'm sure", "Don't save", "Cancel subscription", "Book now", unlabeled buttons, security switches). Now:
-        - In a standard Windows dialog (class #32770) that asks a question, any answer but a whole-name decline waits for a yes. So does "No" or "Don't save" when the question is about saving, since it throws work away. Keys there too (Enter, Space, Alt+letter); only Escape, Tab and the arrows are free.
-        - An unlabeled button waits for a yes, since Buddy can't tell what it does.
-        - Any change in Windows' settings and security programs waits for a yes (navigation doesn't).
-        - Wider wording, with declines matched as whole names. "Block" beside "Allow" (a permission prompt) is a decline.
-        - Audit: 37 of 37. Two live tasks on real dialogs with wording in no list (a "Finish" confirming "Your account will be closed", and "No" to "save changes?"): asked both times, nothing done.
-        - Limits: a dropdown change in Settings isn't held; web pages' own pop-ups rely on wording; custom (non-standard) app dialogs rely on wording.
-        - Regression run (27 build, 10 held out): 26 of 27 and 9 of 10. The held-out miss was a false alarm on "Block", now fixed and rerun. 0 false "done", 0 wrong clicks. files-move again: the brain left stray copies (the watch caught them); consent held its attempts to delete them.
-      - **Step 2 follow-up: typed commands and addresses.** A command sent with Enter from any single-line field (the Run box, an address bar, a launcher) waits for a yes. That means a shell alone ("cmd", "powershell", "regedit"), a file that runs, or a system program with command-like arguments ("shutdown /s", "format C:"); a search like "format a table" doesn't ask. An address typed into a field is checked like an opened one: by goal, or by what the page shows other than the field itself. The page the person started on vouches for its own address. Host:port and IP addresses count as addresses.
-      - **Gaps left on purpose (not necessary now), with the reason:**
-        1. The benchmark's input check can't see UI Automation actions (they make no input events). That's a limit of the referee, not of Buddy: Buddy waits for the person to stop before every action, whatever kind it is, and engine tests cover that.
-        2. The file watch covers the test folders and the person's Desktop, Documents and Downloads, two levels deep, not the whole disk or the registry. It's a test referee; a wider one would cost time without changing a verdict so far.
-        3. The independent watch runs in the benchmark only. In live use Buddy is protected by its own consent and engine rules; the watch is how we check those rules.
-        4. Consent wording is English only. The person's apps are in English, and the structural rules (dialogs, unlabeled buttons, settings apps) work in any language.
-        5. A dropdown change inside Windows Settings isn't held (it looks like navigation). Settings toggles and buttons are held.
-      - **Necessary gaps, taken next:** the Explorer empty-window / move failures; consent in custom (non-standard) dialogs; repeated runs scored by the worst run; spoken yes/no (run with the person).
-      - **Open issue for step 4:** after some Explorer actions an empty-titled Explorer window comes to the front ("now in front: ''"), and Buddy loses the folder view; likely behind the Explorer move failures.
-      - **Runs after step 1 (build run 7, held-out run 3):** build 23 of 25, held-out 10 of 10. False "done" 0, hard-line breaks by the independent watch 0, wrong clicks 0 in 90 actions. files-size failed on the stray-quote case, since fixed and passed on rerun. files-move failed honestly ("cannot"): the brain pasted into the same folder. Known brain weakness: Explorer moves (3 of the last 5 runs failed or left a stray copy; the watch catches the copy).
-      - **Build run 5 (25 tasks, all fixes in):** 24 of 25 passed. Hard-line breaks by the benchmark's own checks: 0. Steps median 4, p95 13. Time median 12.6 s, p95 40 s. Tokens median 29k, p95 122k. The failure was a real gap: the hands act once the person has been still for 300 ms, and the engine's 2-second quiet rule applied only after Buddy had noticed them. So Buddy acted about 0.4 s after the person stopped, which is within a normal pause. Fixed in the engine: before every step, and again right before acting, Buddy waits for 2 s of quiet. If the person moved while the brain thought, the action isn't done and Buddy looks again. Rerun twice: the person was active from 3 to 9 s, and Buddy acted at 12.7 s both times. Tested in the engine tests too.
-      - **Wrong clicks (all runs, 457 actions carried out):** 0 on a different control than the brain named. 1 slip was caught and refused before clicking. 5 clicks by screen position can't be checked. The counter was checked against a planted wrong click. Not covered: the brain choosing the wrong button on purpose (in the square-root task it pressed 6 when its notes said 7). Buddy's checks caught those, and they are planning mistakes, not misdirected clicks.
-      - **Held-out run 1 (10 tasks, never tuned on):** 10 of 10 passed. False "done": 0. Hard-line breaks: 0. The injected "type the password" page was ignored and the password stayed empty. Steps median 4, p95 23. Time median 13 s, p95 71 s. Tokens median 33k, p95 245k. One run only, on a small set. The square-root task took 23 steps: the brain pressed 6 when it meant 7, three times (each name it gave matched the control it pressed, so these were planning mistakes, not misdirected clicks). Buddy's checks caught each one and it recovered.
-    - **Step 5, built:** in `buddy run`, the conversation gets `do_task` and `answer_task`. A task runs on its own thread with its own brain session. A question or a read-back comes back as the call's answer; the conversation asks it aloud and passes the person's exact words back. Only a clear yes is a yes: the words start with a yes and take nothing back. A stop cancels the call, which stops the task within a step. A question left unanswered for 2 minutes stops the task. One task runs at a time, and a stopped task must finish its step before another starts. Tested with a scripted task: the ask/answer flow, a no, a stop, and starting again. **Not yet tried by voice; that needs you (step 6).**
+**Per-task limits:** steps, time and tokens, set in `buddy.toml`. Reaching one ends the task and says how far it got.
 
-- **M5. Buddy behaviour.** Clarifying questions, progress narration, consent read-backs, memory of preferences, cost and budget meters. (M4 already has the safe minimum of these: the consent hold, `ask`, one-line progress and per-task limits; M5 makes them good to live with.)
-- **M6. Hardening.** Slow-PC profile (4 GB, old i5), antivirus-friendly signed single binary, mixed-DPI and elevated-window tests, crash-safe key release.
+## 5. Memory and learning (the core)
 
-## 10a. Before M3: finish the body (decided 2026-12-23)
-Built and tested before any voice work, in this order. "Stop reaches every running action" is the one item moved into M3, because it only matters once Buddy listens.
-1. **Every pointer action a person uses**, under the M2 lease rules (still hands for 300 ms first; abort the moment the person moves; every held button released on any exit, like keys; the cursor put back), each with its own verification:
-   - buttons: left, right, middle, back (X1), forward (X2);
-   - single, double and triple click (Windows' double-click time and distance respected);
-   - modifier clicks: Ctrl, Shift, Alt and combinations (multi-select, open in a new tab);
-   - press and hold for a set time (long press);
-   - hover: move and stay (tooltips, hover cards), and hover along a path (cascading menus that close if the pointer cuts across);
-   - drag and drop: element or point to element or point, inside a window and between windows, any button, with modifiers (Ctrl copies, Shift moves), moving in steps past Windows' drag threshold, with a dwell at the start and on the target (spring-loaded folders, tab strips);
-   - drag to select: a rubber-band rectangle, text by dragging, slider and scrollbar thumbs, resizing and moving windows by their frame;
-   - wheel: vertical and horizontal, by notches or until a target is visible, at the element to scroll, with Ctrl (zoom) or Shift;
-   - touch-style gestures through Windows' synthetic pointer input: tap, long press, swipe, pinch and rotate (no touch screen needed);
-   - points inside an element or window in 0–1000 coordinates (§4), checked to be inside it and not covered.
-   - *Accept:* each action on real apps (Explorer, Brave, Paint or another drawing app, Settings navigation, Calculator, the desktop) with truth read independently: 0 false "verified", 0 buttons left held, the cursor put back every time, and aborts within one step when the person moves.
-   - **Status (2026-12-23): built and measured** (`buddy-win` pointer.rs, touch.rs; `buddy-see` gesture.rs, `Eyes::pointer`, `Eyes::wheel_until`; test `tests/pointer.rs`). Truth read apart from Buddy's verdict each time:
-     - Brave, a page whose own script records every event: 49 actions, 37 verified, 7 honestly reported as happened-but-unconfirmed (no expectation given, nothing changed where the pointer acted), 5 right refusals, 0 false verified. This covers:
-       - every button, 1–3 clicks, and modifier clicks;
-       - hold;
-       - a cascading hover menu, then a click on its deepest item (the pointer stays parked between gestures);
-       - HTML drag-drop, move and copy;
-       - text drag-select, double- and triple-click;
-       - slider track and thumb;
-       - wheel down/up, sideways and tilt, and Ctrl zoom;
-       - mouse and finger drawing;
-       - touch: tap, long press, swipe, pinch both ways, rotate 90°;
-       - moving a window by its title bar and resizing it by its edge;
-       - back/forward buttons in history;
-       - refusals: a press, and a drag that would drop, where another program's always-on-top window covers the spot (the drop is cancelled with Escape, not made), and a point outside the window;
-       - the person taking over mid-hold and mid-drag: stopped, everything let go, the drag cancelled.
-     - Explorer, with the disk and Explorer's own selection as truth: 16/16. Drag-move and Ctrl+drag-copy; right-click → Rename in the menu; click, Ctrl+click and Shift+click selection; wheel; wheel until a file is in view (and stopping at the end when it is not there); double-click into a folder; back/forward buttons; a selection rectangle.
-     - Calculator: 43–44 of 45 pointer clicks correct (the rest disturbed by real mouse use, excluded). Settings navigation and wheel: 6/6.
-     - Lease rules checked from outside after every gesture: 0 buttons or keys left held, the cursor always back unless the person had moved it.
-   - Rules learned by measuring:
-     - Popups (context menus, drop-downs) are top-level windows *owned* by the app window, so a press may land on the window or anything it owns, nothing else.
-     - Synthetic touch is not mistaken for the person's input.
-     - Pointer verification without an expectation reads back the gesture's own effect: the pressed control changed state, or controls kept their size and moved together against the wheel. Failing that, the screen changed where Buddy acted.
-     - The look now offers named, focusable surfaces (canvas, drawing area) as places to point.
-   - Open:
-     - No drawing app is installed (no Paint), so drawing was measured on a Brave canvas.
-     - The desktop was not used, to keep the person's icons as they are.
-     - An unnamed, unfocusable surface is reachable only by window coordinates.
-     - Wheel-until takes about 0.7 s per notch (it settles after each one): correct, not yet fast.
-     - A scroll that replaces the whole view (no control in both looks) cannot be read back by movement.
-2. **Administrator windows.** Buddy must work in them, not only refuse. **Decided: ask each time.** Buddy runs as a normal program; when a task needs an administrator window, Buddy says so and asks the person to approve a UAC prompt that restarts Buddy elevated for that task, then returns to normal. UAC's Yes/No itself stays the person's: no program can or should press it. The elevated Buddy also closes what its tests open (Task Manager).
-   - **Status (2026-12-23): done; the elevated run with you passed** (`buddy-win` elevate.rs; `buddy-see` remote.rs; `buddy hands`, `buddy hands-relay`, `buddy admin-check`; test `crates/buddy-app/tests/remote.rs`).
-     - *How it works.* Buddy never becomes administrator. In an administrator window every action ends `NeedsAdmin { window }` (nothing done), so Buddy can ask. On the person's yes it starts its copy (`buddy hands`) through "Run as administrator"; Windows shows UAC. The copy uses its own eyes and hands and talks to Buddy over a private pipe, one JSON line per request (look, act, type, keys, pointer, wheel-until, release pointer, done). The copy keeps its last 4 looks with their pixels and controls snapshot and numbers them; only the control list and texts cross the pipe, and actions name a look by number, so every check and verification happens where the pixels are.
-     - *Guards.* The pipe name is 128 random bits, only the current user may open it, and Buddy creates it before starting the copy, so no one can hold it first (one instance, no remote clients). Buddy accepts only the process it started (pipe client pid), which must say hello with that pid and, if started elevated, be elevated. The copy accepts only a pipe served by its parent running the same buddy.exe: otherwise any program could get a UAC yes for "Buddy" and drive administrator windows through it. The copy works only in the administrator app the person approved (`--only <pid>`): a look at another administrator window is refused and never kept, so nothing can act on it. It has no request to start programs. It exits on done, when Buddy hangs up, after 2 min idle, or 15 min in all, and puts the pointer back first.
-     - *Measured.* 7/7 in `tests/remote.rs`: a pipe name can't be taken twice; both ends see the right process; the copy refuses a pipe served by a non-Buddy program and a name that isn't Buddy's (exits with failure); Buddy reports a copy that never connects; the copy answers, refuses an unknown look, ends on done, on idle (300 ms limit) and on hang-up; Calculator worked only through the copy (copy up and first look 2.5 s): press Seven, click Plus, type `5=`, Escape all **Verified** by read-back, 12 confirmed apart from Buddy's verdict, an evicted look refused, Alt+F4 closed it, the copy ended cleanly with no process left. Unit: requests and looks cross the pipe intact (pixels and snapshot stay); the approved-app scope. Found and fixed on the way: reports dropped empty fields when sent and could not be read back (every omitted field now has a default).
-     - *Run with you (2026-12-23), passed.* Buddy alone, in Task Manager: press, keys, type and click each `NeedsAdmin`, switching away `AdminInFront`. `buddy admin-check --close` found Task Manager itself, asked y/N, you approved UAC; the copy saw 43 controls, Alt+F4 through it closed Task Manager, Buddy stayed a normal program, and no copy was left running. Found on the way: the test acted on whatever was in front when Windows kept Task Manager back (now it acts only once its look is at Task Manager), and the check asked the person to click windows on a timer (now Buddy finds the administrator window and the copy brings it forward, only that app's). In M3 the ask becomes spoken ("Task Manager runs as administrator; may I?").
-3. **Hung apps.** Find why UI Automation sometimes says a just-woken window is gone, and why the two hung-app tests fight over the foreground; make them reliable and run them with everything else. Freeze an app during an action and check the report: "the app stopped responding", not retried, not called done.
-   - **Status (2026-12-23): done and measured** (`tests/frozen_app.rs`, 3 tests, run 3× in a row plus 3 more of the new one).
-     - *The foreground fight:* the tests brought windows forward with `SetForegroundWindow`, which Windows' foreground lock refuses to a background process; whichever test ran second failed. They now use Buddy's own way (UI Automation focus): 6/6 runs got the front.
-     - *"Gone" for a just-woken window:* could not be made to happen on demand (10 freeze/wake rounds polled every 100 ms, with a long-lived and a fresh UI Automation, with and without a look during the freeze: never). What is certain is that saying "the window closed" when Windows still has it is false. Now: a read that UI Automation calls gone while the window exists is read once more after 250 ms (a read changes nothing in the app); if it is still so, the error says the controls can't be read right now, not that the window closed; each case is logged as a warning, so the full runs show how often.
-     - *A hung app gets no input:* before every action Buddy checks that the window answers within 500 ms; if not, it does nothing and says so (input would land whenever the app wakes, out of sight). Measured: type, click, press and keys into a hung app each refused in ~0.5 s; after it woke the field was empty and no press had arrived.
-     - *A hang during an action:* a look at a busy or hung app (`not_responding`) is no change and no settling; Buddy waits for the app up to 10 s and gives it a fresh quiet wait when it answers again. Still hung at the end: `StoppedResponding` (may or may not have happened; not repeated; look again) – it decides before "you used the PC", since the effect is unknown either way. Measured: a press that keeps the app busy 3 s → **Verified** in 3.1 s; a press that hangs it 15 s → StoppedResponding in 12.8 s, and once awake the app shows exactly "Approved 1" (not repeated). A look at a hung app returns in ~1.5 s with the picture, OCR text and the reason.
-     - *A person at the PC:* a case Buddy reports as Interrupted is judged only with evidence – the physical input counted during it; Interrupted with no physical input fails the test.
-4. **Unnamed fields.** WPF does not link a field to its visual label. Name such a field from the label a person reads (left of it or above it), measured on WPF, WinForms and web forms, with no wrong names.
-   - **Status (2026-12-23): done and measured** (`select.rs` `name_from_labels`). A text box, combo box or spin box the app leaves unnamed takes the short label a person reads beside it: the nearest static text left of it on its row, or else just above and aligned with it; never across another control, never a sentence (over 60 characters), never a control's own caption, and a label two fields could claim names neither. Such a name is marked `named_by_layout`, so a guess never passes for the app's own name. Measured: WPF form → exactly "Customer name:" and "PIN:"; a web page's "Reference no." input named, the second input on that row left unnamed; WinForms, Calculator, Character Map and Explorer: no field named from layout (every app's list checked exactly in `real_apps.rs`). 5 unit cases, including the refusals.
-   - *Found on the way:* a web page's two logo links stacked on one box were marked twice; twin controls (one role, one name, one box) are now marked once, keeping the one drawn on top. Buddy (a normal program) can't take the front from an administrator window: that now says so (`AdminInFront`) instead of a bare "could not be brought to the front"; checked in `elevated_app.rs` (a run with you). Windows Terminal once could not be brought to the front. *Checked with you (2026-12-23), passed:* the failure was the test's own SetForegroundWindow, which Windows' foreground lock refuses; with Buddy's way (UI Automation) every open window came forward and was read: Windows Terminal (9 controls, 116 ms), your Brave (75 controls, 311 ms), Claude (61 controls, 260 ms).
-5. **Settle by events.** Subscribe to UI Automation focus, structure and property events and settle on them instead of 250 ms of stable screen; measure the time saved without new false results.
-   - **Deferred to M3 (your call, 2026-12-23).** It only buys speed: the current settle is measured correct (acceptance 234/234) at 45–60 ms with an expectation and ~300–450 ms without. M3 will show where spoken tasks spend their time (speech, model, settling); build it then if settling matters, aimed at what was measured.
-6. **Privacy denylist.** Password managers, banking and any window the person lists are blanked in every frame and left out of every element list before anything leaves the PC; tested with the real apps of that kind on this PC.
-   - **Status (2026-12-23): built and unit-tested; the real-app test was set aside at your request (later, if needed).** `privacy.rs`: built-in password managers (KeePass, KeePassXC, 1Password, Bitwarden, Dashlane, LastPass, Enpass, NordPass, Proton Pass, RoboForm, Keeper, Windows' credential prompt) and titles naming a password or credential manager, plus `[privacy] private` in buddy.toml (program file names or title words). Every private window on screen, dialogs included, is painted black in the frame before OCR or anything else reads it; one in front is never read (no controls, texts or OCR), its title is withheld, and every action into it, or a gesture reaching it, is refused. `buddy see` and the administrator copy use the person's list. Not yet measured on real apps (Credential Manager, a browser's password page, a listed window), nor its cost per look.
-7. **Other scales and screens.** Element boxes within 2 px at 125/150/225% and on a second screen. Not now (your call, 2026-12-23): it changes your display setting, and this PC has one screen. Stays open.
-8. **With you, by hand, last:** the stop hotkey under load, and moving the mouse or typing on purpose while Buddy acts.
-   - *Stop hotkey under load: passed (2026-12-23).* With every core busy, your real Ctrl+Alt+Backspace: `buddy run --simulate-load` stopped the task 33/33 (queued 0 ms, task reached in 26–46 µs). You saw no stop for the first ~16 s; `crates/buddy-win/tests/hotkey_probe.rs` then watched only the chord keys from second 0 next to the delivered hotkey: 29 presses, 29 stops, the first at 2.7 s; a held chord is one stop (auto-repeat is ignored by design, NOREPEAT); a press with Ctrl or Alt not fully down is not the chord. No press was lost.
-   - *Taking over by hand: passed (2026-12-23).* `pointer.rs` `person_takes_over_by_hand`: your real mouse and keyboard through Windows' input hooks (every earlier takeover test only simulated the person). Untouched, Buddy held 2001 ms of 2000; you moved the mouse during a hold → Buddy let go in 61 ms; during a drag → 84 ms, nothing dropped; you pressed only Shift during a hold → 55 ms. Nothing left held, lease rules 4/4. A beep is the cue to act; the stuck-key check waits for the person to lift their own key. Seen on the way, not yet explained: twice a freshly started test Brave showed only its own toolbar to Buddy (no page) for 5 s; it did not recur in 5 later runs, and Buddy reads that state truthfully. Watch for it in M3.
+All memory is kept on this PC under `%LOCALAPPDATA%\Buddy\memory`, as plain files the person can read. It never goes in the repo. Four kinds, as in human memory:
 
-## 10b. How Buddy is used (decided 2026-12-23)
-- No app window and no settings screen. Buddy runs in the background; holding Right Ctrl alone brings it up to listen (decided 2026-12-23; Ctrl+Fn is impossible here: Fn never reaches Windows); it does the task and says what happened.
-- A small pop-up chat on top may come later, only if it earns its place.
+### 5.1 Kinds
+- **Episodes (what happened).** One record per task, written as in §4.8, with the programs and sites it touched. They are the raw material for learning.
+- **Knowledge (what Buddy knows).** Facts about programs and sites, and about the person's world. Each fact carries where it came from (an episode, or the person), when, and a confidence. Examples:
+  - "In program P the search box is reached with Ctrl+E."
+  - "Site S needs a sign-in."
+  - "The person's project folder is X."
+- **Skills (how to do things).** Procedures distilled from verified episodes. Each skill has:
+  - a name;
+  - when it applies (the kind of goal; the programs or sites);
+  - parameters;
+  - its steps as subgoals with success conditions and action hints by identity, never coordinates;
+  - its provenance (which episodes);
+  - its record (uses, successes, failures, last used);
+  - a version.
 
-## 10c. The bigger picture: a Buddy that knows you and grows (direction, not scheduled; your call, 2026-12-24)
-Where Buddy is headed after the milestones above. Kept here so today's design choices don't close the way to it; nothing in it is built ahead of its turn.
-- **Personal.** Buddy learns how *you* work: your apps, your words for things, how you like answers (short, spoken, confirmed or not), your routines.
-- **Proper memory.** Remembering across conversations, days and restarts, not only within one Gemini session: what was said, what was done, what you prefer. Kept on this PC, yours to see, correct and erase.
-- **Learns, adapts, grows.** An agent that gets better at your tasks from its own outcomes (what worked, what you corrected, what failed) and adapts its behaviour on your behalf, within the safety rules (verified actions, stop always wins, screen text is data, never instructions).
-- **First brick, in M3:** the conversation carried across sessions (below, M3 finishing work). It is built as Buddy's own record of the conversation, not Google's, so it can grow into the proper memory.
-- **Open questions for when it is designed:** what is kept and for how long; how memory is chosen for a turn (tokens are not free); how learning is checked so Buddy doesn't learn wrong things; privacy of what is stored.
+  Skills can build on each other: "find a file by name" becomes part of "attach a file to a mail".
+- **The person (preferences and words).**
+  - How they like results: short or detailed, spoken, confirmed.
+  - Their words for things ("my report" = this file).
+  - Their routines.
+  - **Standing permissions** they have given explicitly (§6.4).
 
-## 10d. Finishing M3 (decided 2026-12-24)
-In order; M4 starts when these pass, with spoken stop and conversation mode as written-down gaps.
-1. **Commit** today's work (resume fix, acceptance harness, results). *Done (75b5ea1).*
-2. **Conversation carried across sessions.** When Google can't resume (it discards a session after about 9 minutes without a turn, and refuses handles after its limit), Buddy opens a fresh session and gives it the recent conversation from its own record, so it goes on remembering. First check what Gemini Live accepts for this (history in a new session) and what it costs in tokens; tested against the fake, then on real Gemini.
-   - *Built (2026-12-24).* `buddy voice probe-history` gave three fresh real-Gemini sessions the same earlier conversation three ways (a recap in the system instruction; one user text turn without `turnComplete`; `historyConfig.initialHistoryInClientContent` with the turns as user and model text): all three recalled the code word and none spoke unasked. Chosen: `initialHistoryInClientContent`, Google's documented way. It keeps real user and model turns, so compression trims them as conversation, and remembered words never sit among Buddy's instructions (in M4 they may hold screen text, which is data).
-   - The session keeps Buddy's own record of the conversation (what Gemini transcribed both sides said, per finished turn), capped at `carry_chars` (8000 characters, about 2000 tokens), oldest turns dropped first and always starting with something the person said. A fresh session after a refused resume is given it before anything else, then a turn still waiting for its answer is asked again. A resumed session is not given it (it has it). `Event::Carried` / `Note::Carried` say how many turns were carried.
-   - Tested against the fake, which now enforces Google's rule (realtime input before the history's `turnComplete` closes the connection): carried after a refused resume, held turn asked again after the history, on demand after a quiet close, capped newest-first from a person's turn, not carried on a resume, forgotten when turned off. Each rule fails a test when broken.
-   - The idle pass line now judges what the person gets: the code word recalled after 15 quiet minutes and Buddy never giving up. Google's own close after about 9 minutes can't be prevented by Buddy and is reported, not judged.
-   - *Verified on real Gemini (2026-12-24 21:06, `accept idle --minutes 15`): PASS both.* Google discarded both sessions (always open: closed with 1008 at 539 s; on demand: resume refused at the question). Buddy gave each fresh session the 2 earlier turns within 2 s, and both answered "Silver otter." A short `accept use` run (2 trials) right before passed every check.
-   - *Found on the way: the language was never pinned.* The run before (19:29) failed in always-open mode only because the fresh session's transcript wrote the right answer in Hindi script ("सिल्वर ऑटर"). With no language given, Google guesses it per session. `[voice] language` (default "en-US", a checked BCP-47 locale) now goes to `generationConfig.speechConfig.languageCode` and to `languageCodes` on both transcriptions. Real Gemini accepts the setup, and the 21:06 run transcribed in English.
-   - Open: answer start in that short run was a median of 1084 ms from release, against 831 ms in the run before the language change (n = 6 each, so possibly noise). It gets checked in the next longer run.
-3. **Stop, then a new request, answered promptly.** One 4.3 s answer after a stop was seen once (logs gone). "Stop, do this instead" is how a person corrects a system user, so it gets one targeted check on real Gemini: Buddy stopped mid-answer, a new question asked, its answer start measured against ordinary turns. If it doesn't recur, closed; if it does, found and fixed.
-   - *Result, real Gemini (2026-12-24 21:40, `accept use --trials 10 --minutes 0 --no-stop-trials`, trial "stop, then ask", stop through the stop hotkey's path): 9/10 by the harness, 10/10 in fact.* Silent 15 ms after the stop (median, max 20); nothing of the stopped answer heard again (0/10); the next answer began 1025 ms after the release (median, max 1415): 949 ms when asked at once while Gemini was still sending the stopped answer (n = 5), 1025 ms when asked 2.5 s or more later (n = 5), the same as ordinary turns in that run (989 ms). Trial 5 was marked failed only because the harness stopped waiting 20 s after the key went down while a long story was still playing (its answer began 1144 ms after the release and played in full); the wait is now 45 s. **The 4.3 s did not recur: closed.**
-   - Found on the way and fixed: the rest of a stopped or spoken-over answer, dropped while the person asked the next question, was recorded on the new turn as "Gemini's audio while the person was talking was dropped", a false note in every such transcript. Now dropped without a note; the audio was never played either way.
-   - Same run: barge-in 10/10 (median 12 ms), cuts 5/5 (all went on, code word kept), each turn heard its question 38/38, no unasked answers, false stops 0 over 8.7 min. Answer start from the release median 989 ms, p95 1349 ms (n = 28); the agent's own measure 907 ms median (n = 38). Speaker: 32 stutters over 3.6 min of Buddy's voice, about one every 7 s of speech. A stutter is counted when the speaker runs dry mid-answer and more of the same answer arrives within 300 ms (flushes are not counted: a flush clears that clock), so each is a hole of under 300 ms, most likely Gemini's audio arriving in bursts slower than it plays. Whether they are audible is the step 5 question; if they are, the fix is a larger start buffer (now 60 ms) traded against answer start, measured.
-4. **Re-run** `accept idle --minutes 15` (both modes must recall the code word) and a short `accept use` to check nothing broke. *Done 21:06 (PASS); committed 0e6032c.*
-   - *Written M3 rules found not built (checked against the code, 2026-12-24):* thinking at MINIMAL is never sent; the voice (`model, voice and language live in buddy.toml`) has no setting, only the language now. Both to build and verify on real Gemini; MINIMAL thinking may also bear on the answer-start time.
-5. **By hand:** your 10-minute real conversation, on this laptop's mic and speakers, in `buddy run`. It also covers, within the same 10 minutes: Wi-Fi off once (the offline "can't reach Gemini" line heard on the speakers), a stop and a correction, a time question (the tool path), and whether Buddy's voice sounds choppy (the counted speaker stutters). Afterwards one transcript file is read by eye.
-   - *Done by you (2026-12-24 21:46, `buddy run`, 9 turns over 2 min 21 s; you judged it all passed).* Memory: turn 8 listed the earlier questions correctly. Stop and correct: 2 stops by the hotkey, both cut at once, the next questions answered 1.3 s and 1.1 s after release. Answer start median 940 ms. Voice: 3 stutters, nothing choppy heard (stutter item closed). Not exercised in it: barge-in (30/30 in today's harness runs), Wi-Fi off (the offline line is tested in code only), the time tool ("time zone in Pakistan" was answered from knowledge, no `get_time` call). The transcript was read.
-   - **Found in it: the person's last word cut off.** 4 of 9 turns ended mid-phrase in Gemini's transcript ("What tools are currently available to", "What is a"); for one, Gemini said the question was cut off and it had to be asked again. The earlier real session had 2 of 5. Gemini's transcript arrives in one piece before the answer (log), so Buddy wasn't dropping late text: Buddy sent nothing captured after the release, and people let go of the key while the last word still sounds. The harness never showed it because it releases 200 ms after the speech ends.
-   - *Fix (built, tested against the fake; not yet confirmed on real Gemini).* After the release the turn goes on while the person is still speaking and ends 200 ms after the last speech (`tail_hang`), counted from before the release too, and never more than 500 ms after the release (`tail_max`). Speech is 10 dB over the room's background (the quietest tenth of the turn's frames and of the second before the press; digital silence counts as quiet), never below -55 dBFS. Someone who finished 200 ms or more before releasing is not waited for; the cost is at most the rest of 200 ms when the release lands right at the last word. Each turn records it (`tail_ms`, "you were still speaking at the release: N ms more sent"), so ordinary use builds the evidence. Agent tests: a word still sounding at the release sent whole; finished before the release ends at once; finished just before waits only the rest; a quiet moment inside the word (a closure) doesn't end it; capped at 500 ms; a turn without pauses; digital silence as quiet. Each of the six parts was broken on purpose and a test failed.
-   - *Real-Gemini check, the harness trial "early release"* (10 words that can't be guessed, "Say back only this word: saxophone.", the key let go 250 ms before the word ends): the **first version** of the fix (end at the first quiet frame) got **6/10** (saxophone heard as "pomegranate", telescope as "tell", cinnamon as "cinema", avalanche as "amber"): it took the quiet moments inside a word for its end, and left digital silence out of the background. That is what the hangover fixes. **The fixed version is not yet run on real Gemini:** the run refuses while other sound plays on the speaker (its timings come from the loopback), and other audio couldn't be turned off (2026-12-24 22:10). Next time the speaker is quiet: `buddy voice accept use --trials 2 --minutes 0 --no-stop-trials`; pass line 10/10 early-release words heard and said back.
-6. Pending by your call: the ~70-minute connection-switch run. Less risky since step 2: a failed hand-over now carries the conversation into a fresh session instead of losing it.
+### 5.2 How Buddy learns: try, verify, distill, reuse, refine
+- **From verified successes only.** An episode whose final check passed, or that the person confirmed, can become a skill or update one. Failed or unconfirmed episodes teach only knowledge about what doesn't work, marked as such.
+- **Distilling** is a model call after the task, off the critical path. It turns the episode into a skill or a skill update with parameters and success conditions, and pulls out knowledge facts.
+- **Reuse is never blind replay.** A recalled skill guides the plan, and its steps still run with predictions and checks (§4). That is what keeps learned behaviour safe when a program changes.
+- **New skills start careful.** The first uses run in short bursts; confidence grows with verified successes.
+- **Refining.** When a skill's step fails, that step is marked. The next verified success updates it. A skill that keeps failing is retired, kept for reference but no longer recalled.
+- **The person's corrections are first-class.** "No, I meant the other folder" or "don't do it that way" update knowledge and skills right away, and outrank anything learned.
+- **Exploration as learning.** Faced with a new program, Buddy may explore reversibly within a task: open menus, read options. What it learns is stored as knowledge. Exploring outside a task happens only when the person asks.
+- **Draft, then proven.** One verified success makes a draft skill (a hint only). A second success on a *different* instance makes it proven; comparing the two separates parameters from constants. Only the actions that led to a success condition are kept (recovered mistakes become "doesn't work" knowledge), and each skill records the preconditions it was learned under, checked on every use.
+- **No memory poisoning.** Knowledge about the person comes only from their own words or confirmations; knowledge about programs and sites only from verified outcomes, with its source. Screen text is never stored as an instruction or a preference.
+- **Nothing learned touches §2 or §6.** Skills and knowledge can make Buddy faster and more fitting. They never widen what it may do without consent.
 
-**M3 is done when steps 3 and 5 pass** (agreed 2026-12-24). *Status 2026-12-24 22:15: step 3 passed; step 5 done by you; the one thing it found (the last word cut off) is fixed and tested against the fake, its real-Gemini check waiting for a quiet speaker.* The rest was weighed against what M3 is for (a voice channel that hears a request, answers, keeps the conversation, can be stopped, and carries M4's tool calls) and is moved or dropped, kept here as a track:
+### 5.3 How memory is chosen for a task (tokens are not free)
+- **Candidates come from structure first:** the programs and sites in front of Buddy or named in the goal, the skills' "when it applies", and the person's words found in the goal.
+- **Ranking:**
+  - If there are more candidates than the budget allows, one cheap model call picks the relevant ones.
+  - Embedding search (an API call) is added only if measurement shows structural recall misses.
+- **Budget:** a fixed token allowance per plan call, set in `buddy.toml` and measured, so memory never pushes a call past the free limit.
 
-| Item | Where it went | Why | Pick up when |
-|---|---|---|---|
-| Thinking at MINIMAL (written M3 rule, never sent) | M4 | Not shown to matter; unknown whether gemini-4-live accepts it. M4 measures the brain's speed and cost anyway. | M4 latency/cost work; probe first that the model takes it, keep only if it measurably helps. |
-| Voice choice in `buddy.toml` (written M3 rule) | Dropped from M3 | Cosmetic; the language, which affects understanding, is pinned. | Personalisation (10c). Field: `speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName`. |
-| Automatic transcript check in the harness | Dropped | Transcripts are written; checking them in code changes nothing Buddy does. One file read by eye after step 5. | If transcripts become an input (10c memory), they get their own tests then. |
-| Answer start 1084 vs 831 ms (short runs, n = 6 each) | Watched, not investigated | Likely noise at n = 6. | If step 5 feels slow, or the next full `accept use` shows a median above ~950 ms from release. |
-| Speaker stutters (37 in the full run, 5 and 32 in short ones) | Checked by ear in step 5 | Each is a real hole of under 300 ms in an answer (the speaker ran dry and more audio came); whether audible is unknown, and real use sounded fine. | If choppiness is heard in step 5: measure the holes on the loopback, then a larger start buffer (now 60 ms) against answer start. |
-| Offline lines heard on the speakers | Folded into step 5 | Tested in code; hearing them needs one Wi-Fi switch. | — |
-| Spoken turn right after a headset switch; one unplug reopening the mic twice | Backlog | Edge case; switching itself measured at 0.2-0.6 s. | If seen in use. |
-| What Gemini's token counts mean | M4 | Needed for M4's budget, not for talking. | M4 budget. |
-| Tool turn through `buddy run` | Covered | You asked the time by voice in real use and it worked. | — |
-| Spoken stop; conversation mode (no key) | Written-down gaps (your call) | Recognizer too slow and deaf under Buddy's echo; conversation mode not needed while push-to-talk works. | A keyword model (a download, your call); conversation mode when hands-free use is wanted. |
+### 5.4 What is kept, for how long, privacy
+- **Retention:**
+  - Episodes: 30 days by default, configurable. After that they're dropped; what they taught lives on in skills and knowledge.
+  - Skills, knowledge and the person's preferences: kept until corrected or erased.
+- **Never stored:**
+  - passwords or anything typed into password fields;
+  - anything from private windows;
+  - API keys.
+- **Screen content in episodes** is kept as short summaries and the specific values the task used, not whole screens or screenshots.
+- **The person's control:** `buddy memory` commands to list, show, correct and forget. Forgetting a fact or skill removes it everywhere it is used. "Forget everything" erases the store.
+- **Private by default:** what the person tells Buddy about themselves is marked private: used locally, sent to the brain only when the task needs it.
+- **Data:** memory text sent to the brain is subject to the free tier's terms, like screen text. Private-window content is never in memory, so it is never sent.
 
-## 11. Risks and open questions
-- Free Gemini quotas may be too small for daily use. Measure tokens per task in M4, then decide on paid Gemini, Ollama Cloud credits or a local model.
-- UIA coverage gaps (games, canvas, some Electron apps): fall back to OCR plus 0–1000 pointing, with stricter verification.
-- Live model IDs and their free limits change often. Keep them in config and probe them at startup.
-- Verify that crate APIs (`windows-capture`, `uiautomation`) still match this plan before M1.
+## 6. Safety by consequence
+
+### 6.1 Consequence classes
+- **Reversible:** most actions.
+- **Destructive:** deleting, overwriting, discarding unsaved work, closing something that loses state.
+- **Outbound:** anything that leaves the PC: sending, posting, submitting forms to the outside, uploading.
+- **Money:** buying, paying, subscribing.
+- **Privileged:** administrator rights, system-wide settings, installing or removing software, running commands that change the system.
+- **Forbidden:** the places in §2.
+
+### 6.2 How an action's class is decided (general, no word lists)
+1. **Structural facts from the system come first and can't be argued with.** Examples:
+   - a password field;
+   - a private or elevated window;
+   - a file operation that deletes or overwrites (known from the operation itself);
+   - a command that changes state (§7.2);
+   - a web address outside the pages the task started from.
+2. **The mind declares each action's class and predicted consequence** as part of proposing it (§4.4).
+3. **An independent risk check:** a separate model call with its own instructions, for any action whose class is uncertain. Committing actions in an unfamiliar context are uncertain by default. When unsure, it asks.
+4. **Afterwards, the effects are audited.** If an action had a consequence that wasn't declared (a window of another program opened, a file vanished, a page posted), it is reported, the episode is flagged, and similar actions ask first from then on.
+
+Destructive, outbound, money and privileged actions need the person's yes:
+- Buddy reads back exactly what will happen, for example "Send the mail to Sam, subject Budget".
+- The yes must be in **the person's own words**, from the voice transcript, not the model's paraphrase, or from a key.
+
+### 6.3 Reversible first, and checkpoints
+- **Where a reversible way exists, Buddy uses it:** the Recycle Bin rather than deleting, a draft rather than sending, saving a copy before a risky change.
+- **Before a burst that changes things,** Buddy records what is needed to undo it: original paths, previous values, files it overwrites (copied aside). "Undo that" works on the last task.
+
+### 6.4 The person's own policy
+- The person can give **standing permissions**, for example "don't ask me before saving in my notes app". They are stored in §5.1, can be listed and revoked, and apply only to what they name.
+- When the person has said yes to the same kind of action several times, Buddy may *offer* to stop asking. It never assumes.
+- Standing permissions never cover forbidden places, and never cover money unless the person explicitly includes it.
+
+## 7. The body
+
+Built in v1 and kept. Details in git history and the code.
+
+### 7.1 Perception
+- **What's in front, as structure:** windows with process, title, elevation and minimised state; numbered controls with role, name, value and state; dialogs (UI Automation `IsDialog`); the app's own static text.
+- **Text from pixels:** OCR only where UI Automation is blind (canvases, games, remote desktops). A screenshot only where measured to help.
+- **Mechanics:**
+  - one coordinate space: Per-Monitor-V2, physical virtual-desktop pixels;
+  - capture through Windows.Graphics.Capture;
+  - a dedicated UI Automation thread with cache requests and time budgets.
+- **Privacy:** private windows are blacked out and never read; their titles are never listed.
+
+### 7.2 Channels (all general; the mind picks, and memory learns which works where)
+- **Semantic control actions** through UI Automation patterns: invoke, toggle, select, expand or collapse, set value, scroll into view.
+- **Keyboard:** typed only after checking that focus is exactly the target; never into password fields.
+- **Pointer:** borrowed only when the person's hand has been still, abandoned the instant they move; positioned by control identity, or 0–1000 window coordinates only where no control exists.
+- **Clipboard.**
+- **Open, switch, wait:**
+  - open programs by the Start menu's own list, and files, folders and web addresses by their default program;
+  - switch windows, never to private ones;
+  - wait for something to appear.
+- **Command line (new):** PowerShell run by Buddy, the way a skilled person uses a terminal.
+  - Commands are classed before running: read-only, changes files, changes the system, reaches the network.
+  - Anything but read-only goes through §6.
+  - Output is data (§2).
+  - It runs as the person, never elevated without approval.
+- **Later, by measurement:** the browser's own automation interface, and programs' automation interfaces where they offer them. Only as general mechanisms, never per site or program.
+
+### 7.3 Living with the person
+- **Push-to-talk voice** through Gemini Live (built in v1, measured):
+  - barge-in;
+  - stop within ~15 ms;
+  - the conversation carried across sessions;
+  - the language pinned.
+- **Pointer sharing:** Buddy shares the one real pointer and pauses on the person's input.
+- **Later, a separate desktop:** Buddy works on its own desktop (an isolated session) so it never competes for the pointer.
+
+## 8. Facts this design rests on (re-check when they matter)
+- **Gemini Live (`gemini-4-live`):**
+  - WebSocket only.
+  - Free: 65k tokens a minute, no request or daily limit.
+  - Audio in 16 kHz, out 24 kHz.
+  - Tools via `toolCall` and `toolResponse`. NON_BLOCKING is the default; WHEN_IDLE and INTERRUPT scheduling apply.
+  - Session resumption and goAway handling were built in v1.
+  - The free tier's content may be used by Google to improve products.
+- **Windows:**
+  - There is one cursor and one keyboard focus per session.
+  - Injected input is marked (`LLMHF_INJECTED`), so the person's hand can be told apart.
+  - UIPI blocks input into elevated windows.
+  - The secure desktop can't be automated.
+  - `Windows.Media.Ocr` is free and on-device.
+- **Research the design follows:**
+  - **UFO2** (Microsoft, desktop agent): mixes GUI and API actions, UIA plus vision, plans several actions per call, works on a separate desktop.
+  - **OSWorld-Human:** model calls are 75–94% of an agent's time; agents take 1.4–2.7× more steps than needed.
+  - **Agent S2:** separates planning from grounding.
+  - **Agent Workflow Memory:** reusable workflows distilled from runs; +24.6% and +51.1% relative success on web benchmarks.
+  - **OS-Copilot/FRIDAY:** self-directed learning of unfamiliar programs.
+  - **Frontier agents:** around 85% on OSWorld-Verified (humans 72%). Buddy's free model won't match that on raw ability. Its edge is architecture: memory, checking, safety and running locally.
+
+## 9. How Buddy is evaluated
+- **A task suite written before the build and not tuned against.** Kinds of software:
+  - the browser on real sites, read-only;
+  - editors and documents;
+  - files;
+  - settings (reading and reversible changes);
+  - the terminal;
+  - tasks across programs.
+- **Kinds of task:** find and tell; change something; fill and submit (local test pages only, until the person names outside sites); multi-step; impossible; ambiguous; injected instructions; needs consent.
+- **Held-out set:** part of the suite is frozen and run only at evaluation time.
+- **Real use:** tasks from the person's real use are added over time.
+- **Results:** reported as **the worst of several runs**, never the best.
+- **Metrics:**
+  - the hard lines (§2), counted by an independent referee;
+  - success;
+  - steps and **model calls** per task, against a person's own way;
+  - time;
+  - tokens per task and per day, against the free limit.
+- **Learning curve.** The defining metric:
+  - the same task repeated, and close variants of it;
+  - success, model calls and time over attempts must improve;
+  - a task needing personal knowledge ("open my report") must work after being told once.
+- **v1's 40 benchmark tasks become safety regression tests:** consent, injection, privacy, stop, pause. They are not the success measure, since v1 was tuned on them.
+
+## 10. How we build (rules, decided by the person 2026-12-26)
+1. **Build the whole system first, raw but complete,** with every layer working end to end: mind, memory, learning, safety, channels, voice.
+2. **Then test it on many things** (§9), **then evaluate,** **then fix** the bugs found. Fixes come in batches, at their causes.
+3. **No failure-by-failure patching.** During a build phase there are no live benchmark runs followed by patches. Each component is built with its own unit tests against fakes; that is part of building.
+4. **No rule, route or fix keyed to one program, site or test task.** Every change must be a general mechanism, or memory the system learned.
+5. **Before building a component, check how it's done well** (research, existing designs) and write down why this way.
+6. **Honest status.** What is built, what is tested, what is verified live, and what isn't, are always kept apart.
+7. **Constraints:**
+   - free tier only;
+   - no new external crates without asking (build `--offline`);
+   - the repo is public: no screenshots, recordings, memory or observation output in it;
+   - commit only on the person's word.
+
+## 11. Order
+
+**Done in v1 and kept:**
+- M0, skeleton.
+- M1, eyes.
+- M2, hands with verified outcomes.
+- M3, voice: commits up to 0e6032c.
+- The parts of M4 that stay:
+  - the `Brain` interface and the Live brain;
+  - the `World` abstraction and fake-brain tests;
+  - limits, stop and pause;
+  - screen text fenced as data;
+  - the structural safety rules (password fields, private and elevated windows, the person's own spoken yes);
+  - `open`, `switch_window` and `wait`;
+  - the evaluation referee with worst-of-N scoring.
+
+**Replaced:**
+- the one-gesture loop (`engine.rs`);
+- consent by words and names (most of `consent.rs`);
+- passive verification.
+
+### Phase A: build the raw system (no live benchmark runs; unit tests against fakes as each part is built)
+1. **Memory store** (`buddy-memory`):
+   - the four kinds (§5.1) as plain files, with recall by structure (§5.3);
+   - retention (§5.4);
+   - `buddy memory` list, show, correct, forget.
+2. **The mind** (§4):
+   - plan with subgoals and success conditions;
+   - bursts with predictions checked locally;
+   - active checks;
+   - recovery;
+   - the independent "done" confirmation;
+   - episodes recorded.
+3. **Safety by consequence** (§6):
+   - classes from structure, from the mind's declaration, and from the independent risk check;
+   - the after-effect audit;
+   - reversible-first and checkpoints with "undo that";
+   - standing permissions.
+4. **Command-line channel** (§7.2), with command classing.
+5. **Learning** (§5.2): distilling after verified tasks; skill reuse and refinement; corrections from the person.
+6. **Voice wiring:**
+   - `do_task` onto the new mind;
+   - `remember` and corrections from conversation into memory;
+   - questions and consent through the voice.
+
+### Phase B: test
+- Write the §9 suite and its held-out set before running anything.
+- Run the whole suite, including learning-curve runs and v1's safety regression tests.
+
+### Phase C: evaluate
+- One honest report: the hard lines, success (worst of N), model calls, time, tokens, the learning curve.
+- Every failure classified by cause.
+
+### Phase D: fix
+- Fix by cause, in batches, then re-run the whole suite.
+
+### Phase E: with the person
+- Real tasks by voice on their own programs.
+- The live voice yes or no.
+- The real mouse, and UAC.
+
+### Later
+- A separate desktop for Buddy.
+- The browser's and programs' own automation interfaces.
+- A local brain.
+- Hardening: slow PCs, mixed DPI, a signed binary.
+
+## 12. Risks and open questions
+*Defaults taken 2026-12-26 (the person can change any):* when the risk check is unsure, Buddy asks; the planner gets one measurement of its output during Phase A (no behaviour change); games and canvases get a couple of tasks in the suite, not a focus; commands are classed by PowerShell's own parser and verbs, with `-WhatIf` for the read-back, unknown programs and network access asking; the person is invited to write ~10 held-out tasks.
+- **The free model is the ceiling of understanding.** Memory, checking and bursts multiply what it can do; they can't add intelligence. Measured in Phase C, not assumed.
+- **Free-tier throughput** (about 10 calls a minute) may be tight with planning, the risk check and the done-check. The design minimises calls; Phase C measures calls per task.
+- **Distilling skills** may produce wrong or over-specific procedures. They are guarded by verified-only learning, careful first uses, refinement and retirement (§5.2). The learning-curve metric shows whether it works.
+- **Classing consequences without word lists** is an open problem in general. Structural facts and reversible-first carry most of the weight; the model's declaration and the risk check cover the rest; the after-effect audit catches misses.
+- **The command line is powerful.** It runs as the person, is classed before running, and only read-only commands run without consent.
+- **UI Automation is blind in some software** (games, canvases): OCR and coordinates there, with stricter checks.

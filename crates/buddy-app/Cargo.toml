@@ -13,6 +13,7 @@ path = "src/main.rs"
 anyhow = "1.0.105"
 base64 = "0.23.1"
 buddy-core = { version = "0.1.0", path = "../buddy-core" }
+buddy-memory = { version = "0.1.0", path = "../buddy-memory" }
 buddy-see = { version = "0.1.0", path = "../buddy-see" }
 buddy-task = { version = "0.1.0", path = "../buddy-task" }
 buddy-voice = { version = "0.1.0", path = "../buddy-voice" }

@@ -8,6 +8,7 @@ mod bench_checks;
 mod brain_probe;
 mod helper;
 mod logging;
+mod memory_cmd;
 mod see;
 mod talk;
 mod task;
@@ -89,6 +90,11 @@ enum Command {
     Task {
         #[command(subcommand)]
         action: TaskAction,
+    },
+    /// What Buddy remembers: see, correct and erase it.
+    Memory {
+        #[command(subcommand)]
+        action: memory_cmd::MemoryAction,
     },
     /// The task brain (M4): measure the free candidates on saved test looks.
     Brain {
@@ -175,6 +181,9 @@ enum TaskAction {
         only: Option<String>,
         #[arg(long)]
         images: bool,
+        /// Run the set this many times; the worst run is reported.
+        #[arg(long, default_value_t = 1)]
+        repeat: u32,
     },
 }
 
@@ -363,6 +372,7 @@ fn main() -> ExitCode {
             helper::run(&pipe, parent, only, &halt, &config.privacy.private)
         }
         Command::HandsRelay => helper::relay(),
+        Command::Memory { action } => memory_cmd::run(action),
         Command::Key { action } => match action {
             KeyAction::Set { service } => voice::key_set(service),
             KeyAction::Status { service } => voice::key_status(service),
@@ -395,6 +405,7 @@ fn main() -> ExitCode {
                     held_out,
                     only,
                     images,
+                    repeat,
                 },
         } => {
             let private = match Config::load(&config_path) {
@@ -403,7 +414,7 @@ fn main() -> ExitCode {
                 Err(e) => return fail(exit::BAD_CONFIG, &e),
             };
             match known_folder("LOCALAPPDATA", &["Buddy", "usage.json"]) {
-                Ok(usage) => bench::run(&brain, held_out, only, images, &private, &usage),
+                Ok(usage) => bench::run(&brain, held_out, only, images, &private, &usage, repeat),
                 Err(e) => fail(exit::OTHER, &e),
             }
         }

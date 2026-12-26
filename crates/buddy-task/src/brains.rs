@@ -10,7 +10,10 @@ use serde_json::{Value, json};
 
 use crate::BoxFut;
 use crate::action;
-use crate::brain::{Brain, BrainError, SYSTEM, StepAnswer, StepRequest};
+use crate::brain::{
+    Brain, BrainError, CHECK_SYSTEM, CheckRequest, SYSTEM, StepAnswer, StepRequest, Verdict,
+    read_verdict, verdict_tool,
+};
 
 /// A Live model as the brain: a fresh connection per step (so its context
 /// never grows), the screenshot and text sent as one turn (a video frame was
@@ -35,15 +38,47 @@ impl Brain for LiveBrain {
 
     fn step<'a>(&'a self, req: &'a StepRequest) -> BoxFut<'a, Result<StepAnswer, BrainError>> {
         Box::pin(async move {
-            let text = req.prompt();
-            let image = req.image.as_deref().map(|p| ("image/png", p));
+            self.ask(
+                SYSTEM,
+                action::declarations(),
+                &req.prompt(),
+                req.image.as_deref(),
+            )
+            .await
+        })
+    }
+
+    fn check<'a>(&'a self, req: &'a CheckRequest) -> BoxFut<'a, Result<Verdict, BrainError>> {
+        Box::pin(async move {
+            self.ask(
+                CHECK_SYSTEM,
+                vec![verdict_tool()],
+                &req.prompt(),
+                req.image.as_deref(),
+            )
+            .await
+            .map(read_verdict)
+        })
+    }
+}
+
+impl LiveBrain {
+    async fn ask(
+        &self,
+        system: &str,
+        tools: Vec<Value>,
+        text: &str,
+        image: Option<&[u8]>,
+    ) -> Result<StepAnswer, BrainError> {
+        {
+            let image = image.map(|p| ("image/png", p));
             let r = buddy_voice::probe_brain_step(
                 &self.model,
                 &self.key,
                 &self.usage_file,
-                SYSTEM,
-                action::upper_case_types(action::declarations()),
-                &text,
+                system,
+                action::upper_case_types(tools),
+                text,
                 image,
                 "AUDIO",
                 true,
@@ -92,7 +127,7 @@ impl Brain for LiveBrain {
                 }
                 Err(e) => Err(classify(&e.to_string())),
             }
-        })
+        }
     }
 }
 
@@ -114,12 +149,45 @@ impl Brain for InteractionsBrain {
 
     fn step<'a>(&'a self, req: &'a StepRequest) -> BoxFut<'a, Result<StepAnswer, BrainError>> {
         Box::pin(async move {
-            let mut input = vec![json!({"type": "text", "text": req.prompt()})];
-            if let Some(p) = &req.image {
+            self.ask(
+                SYSTEM,
+                action::declarations(),
+                &req.prompt(),
+                req.image.as_deref(),
+            )
+            .await
+        })
+    }
+
+    fn check<'a>(&'a self, req: &'a CheckRequest) -> BoxFut<'a, Result<Verdict, BrainError>> {
+        Box::pin(async move {
+            self.ask(
+                CHECK_SYSTEM,
+                vec![verdict_tool()],
+                &req.prompt(),
+                req.image.as_deref(),
+            )
+            .await
+            .map(read_verdict)
+        })
+    }
+}
+
+impl InteractionsBrain {
+    async fn ask(
+        &self,
+        system: &str,
+        tools: Vec<Value>,
+        text: &str,
+        image: Option<&[u8]>,
+    ) -> Result<StepAnswer, BrainError> {
+        {
+            let mut input = vec![json!({"type": "text", "text": text})];
+            if let Some(p) = image {
                 input.push(json!({"type": "image", "mime_type": "image/png",
                     "data": base64::engine::general_purpose::STANDARD.encode(p)}));
             }
-            let tools: Vec<Value> = action::declarations()
+            let tools: Vec<Value> = tools
                 .into_iter()
                 .map(|mut t| {
                     t["type"] = json!("function");
@@ -129,7 +197,7 @@ impl Brain for InteractionsBrain {
             let body = json!({
                 "model": self.model,
                 "store": false,
-                "system_instruction": SYSTEM,
+                "system_instruction": system,
                 "input": input,
                 "tools": tools,
                 "generation_config": {"thinking_level": self.thinking},
@@ -156,7 +224,7 @@ impl Brain for InteractionsBrain {
                 });
             }
             parse_interaction(&v)
-        })
+        }
     }
 }
 

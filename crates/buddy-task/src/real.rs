@@ -22,6 +22,10 @@ pub struct RealWorld {
     /// Send the numbered screenshot with each look.
     pub images: bool,
     last: Option<Observation>,
+    /// How each window looked when Buddy last saw it in front (no pixels),
+    /// to say what changed in it while another window (a dialog) was in
+    /// front.
+    seen_windows: std::collections::HashMap<isize, Observation>,
     apps: Option<Vec<buddy_win::apps::App>>,
     goal: String,
     /// The windows open after the last action, and the program it acted in:
@@ -48,6 +52,7 @@ impl RealWorld {
             halt,
             images,
             last: None,
+            seen_windows: Default::default(),
             apps: None,
             goal: String::new(),
             after_action: None,
@@ -112,6 +117,7 @@ fn view_of(obs: &Observation, others: &[buddy_win::WindowInfo], images: bool) ->
             enabled: e.enabled,
             focused: e.focused,
             password: e.password,
+            dialog: e.dialog.clone(),
         })
         .collect();
     let image = if images && !obs.private {
@@ -187,44 +193,54 @@ fn performed(r: Report) -> Performed {
     }
 }
 
+/// What changed, in one line for the brain.
+pub fn changes_line(c: &Changes) -> String {
+    ch(c)
+}
+
 /// The outcome in one line for the brain.
 pub fn outcome_line(o: &Outcome) -> String {
-    fn ch(c: &Changes) -> String {
-        if c.is_empty() {
-            return "nothing changed on screen".into();
-        }
-        let mut parts = Vec::new();
-        if let Some(w) = &c.window {
-            parts.push(w.clone());
-        }
-        if !c.appeared.is_empty() {
-            parts.push(format!("appeared: {}", c.appeared.join(", ")));
-        }
-        if !c.disappeared.is_empty() {
-            parts.push(format!("gone: {}", c.disappeared.join(", ")));
-        }
-        if !c.changed.is_empty() {
-            parts.push(format!("changed: {}", c.changed.join(", ")));
-        }
-        if let Some(f) = &c.focus {
-            parts.push(format!("focus now {f}"));
-        }
-        if !c.text_appeared.is_empty() {
-            parts.push(format!("text appeared: {}", c.text_appeared.join(" | ")));
-        }
-        if !c.text_gone.is_empty() {
-            parts.push(format!("text gone: {}", c.text_gone.join(" | ")));
-        }
-        if c.clipboard {
-            parts.push("the clipboard changed (something was cut or copied)".into());
-        }
-        let s = parts.join("; ");
-        if s.chars().count() > 600 {
-            format!("{}…", s.chars().take(600).collect::<String>())
-        } else {
-            s
-        }
+    ch_outcome(o)
+}
+
+fn ch(c: &Changes) -> String {
+    if c.is_empty() {
+        return "nothing changed on screen".into();
     }
+    let mut parts = Vec::new();
+    if let Some(w) = &c.window {
+        parts.push(w.clone());
+    }
+    if !c.appeared.is_empty() {
+        parts.push(format!("appeared: {}", c.appeared.join(", ")));
+    }
+    if !c.disappeared.is_empty() {
+        parts.push(format!("gone: {}", c.disappeared.join(", ")));
+    }
+    if !c.changed.is_empty() {
+        parts.push(format!("changed: {}", c.changed.join(", ")));
+    }
+    if let Some(f) = &c.focus {
+        parts.push(format!("focus now {f}"));
+    }
+    if !c.text_appeared.is_empty() {
+        parts.push(format!("text appeared: {}", c.text_appeared.join(" | ")));
+    }
+    if !c.text_gone.is_empty() {
+        parts.push(format!("text gone: {}", c.text_gone.join(" | ")));
+    }
+    if c.clipboard {
+        parts.push("the clipboard changed (something was cut or copied)".into());
+    }
+    let s = parts.join("; ");
+    if s.chars().count() > 600 {
+        format!("{}…", s.chars().take(600).collect::<String>())
+    } else {
+        s
+    }
+}
+
+fn ch_outcome(o: &Outcome) -> String {
     match o {
         Outcome::Verified { how, changes } => format!("Verified ({how}); {}", ch(changes)),
         Outcome::Happened { changes } => {
@@ -314,6 +330,36 @@ impl World for RealWorld {
                     "{private_open} other open window(s) are private: Buddy doesn't read, \
                      list, switch to or act in them. If the goal needs one, call cannot."
                 ));
+            }
+            // Back in a window after another (a dialog closed): what changed
+            // in it meanwhile, which the last action's outcome compared
+            // against the dialog can't show (seen live: a form's "Reset."
+            // went unseen, and the task reset it again and again).
+            let here = obs.window.as_ref().map(|w| (w.handle.0, w.title.clone()));
+            let was = self
+                .last
+                .as_ref()
+                .and_then(|o| o.window.as_ref())
+                .map(|w| w.handle.0);
+            if let Some((h, title)) = &here
+                && was != Some(*h)
+                && let Some(prev) = self.seen_windows.get(h)
+            {
+                let c = hands::changes(prev, &obs);
+                v.notes.push(if c.is_empty() {
+                    format!("Back in \"{title}\": nothing in it changed since you were last in it.")
+                } else {
+                    format!(
+                        "Back in \"{title}\": since you were last in it, {}.",
+                        changes_line(&c)
+                    )
+                });
+            }
+            if let Some((h, _)) = here {
+                if self.seen_windows.len() > 30 {
+                    self.seen_windows.clear();
+                }
+                self.seen_windows.insert(h, obs.without_pixels());
             }
             self.last = Some(obs);
             Ok(v)

@@ -17,6 +17,8 @@ pub struct Control {
     pub enabled: bool,
     pub focused: bool,
     pub password: bool,
+    /// The dialog it sits in, by name and text (any framework's), if any.
+    pub dialog: Option<String>,
 }
 
 /// One look at the screen.

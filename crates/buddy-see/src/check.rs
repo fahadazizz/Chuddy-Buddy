@@ -130,6 +130,7 @@ mod tests {
             checked: None,
             selected: None,
             expanded: None,
+            dialog: None,
             details: Vec::new(),
             text_node: None,
             named_by_layout: false,
